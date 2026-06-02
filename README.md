@@ -16,6 +16,42 @@ TOTP algorithms.
 - [`DEVELOPMENT.md`](./DEVELOPMENT.md) — onboarding for contributors:
   how to build, test, and what to watch out for.
 
+## Advantages, disadvantages & limitations
+
+### Advantages
+
+- **Fully transparent source.** The entire script is plain, auditable
+  JavaScript you install yourself — unlike a closed Chrome extension whose
+  shipped bundle you can't inspect.
+- **Updates are opt-in.** Auto-update is togglable in Tampermonkey, so you can
+  pin a reviewed version and avoid silent supply-chain pushes.
+- **Lightweight and universally installable.** It's a single userscript, so it
+  runs anywhere Tampermonkey runs — including ChromeOS and other locked-down
+  environments where you can't install native extensions.
+
+### Disadvantages
+
+- **No autofill.** Credentials are copy-to-clipboard only; the script never
+  injects values into the page (a deliberate security choice).
+- **Read only.** You can view entries but cannot create, edit, or delete them.
+- **Master-password exposure.** While unlocked, the master password is held in
+  Tampermonkey's disk-backed value storage so every tab can adopt the unlocked
+  state. See [Security notes](#security-notes) for the full trade-off and how
+  to mitigate it (short idle timeout, or the BroadcastChannel-only fork).
+
+### Limitations
+
+- **Won't work on extremely strict sites.** Sites whose CSP blocks
+  `worker-src blob:` can't run the first Argon2 unlock (a permissive site
+  handles the first unlock, then the AES cache covers strict sites). See
+  [Limitations / non-goals](#limitations--non-goals).
+- **Won't work on `http:`-less or empty pages.** The script needs a real
+  HTTP(S) page to run; it won't activate on blank tabs, browser-internal
+  pages, or `file://` contexts.
+
+See [Limitations / non-goals](#limitations--non-goals) and
+[Security notes](#security-notes) below for the detailed treatment.
+
 ## Features
 
 - Fetches a single KDBX file from any public URL via `GM_xmlhttpRequest` (no
