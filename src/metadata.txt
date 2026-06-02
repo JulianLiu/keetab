@@ -4,7 +4,9 @@
 // @version      0.1.0
 // @description  Read-only KeePass password manager backed by a public KDBX URL. Decrypts in memory, exposes search/copy/TOTP via a shadow-DOM panel.
 // @author       julianliu
-// @match        *://*/*
+// @match        https://*/*
+// @match        http://localhost/*
+// @match        http://127.0.0.1/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue

@@ -253,6 +253,21 @@ function installMenu() {
   if (document.readyState === 'loading') {
     await new Promise((r) => document.addEventListener('DOMContentLoaded', r, { once: true }));
   }
+  // KeeTab needs the Web Crypto API (crypto.subtle), which browsers expose
+  // ONLY in secure contexts. KDBX decryption (kdbxweb), the AES-GCM entry
+  // cache (storage.js) and TOTP (otp.js) all call crypto.subtle and would
+  // throw on a plain http:// page. The @match list already restricts us to
+  // https:// plus http://localhost (a secure context), but guard anyway in
+  // case a user widens @match: bail with a clear message instead of crashing
+  // cryptically at unlock time.
+  if (!self.isSecureContext || !(crypto && crypto.subtle)) {
+    console.warn(
+      '[KeePass] KeeTab requires a secure context (HTTPS or localhost); ' +
+      'the Web Crypto API is unavailable here, so it will not activate on ' +
+      'this page.'
+    );
+    return;
+  }
   if (!globalThis.kdbxweb) {
     console.warn('[KeePass] kdbxweb global not present — @require may have failed');
   }

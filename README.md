@@ -45,9 +45,13 @@ TOTP algorithms.
   `worker-src blob:` can't run the first Argon2 unlock (a permissive site
   handles the first unlock, then the AES cache covers strict sites). See
   [Limitations / non-goals](#limitations--non-goals).
-- **Won't work on `http:`-less or empty pages.** The script needs a real
-  HTTP(S) page to run; it won't activate on blank tabs, browser-internal
-  pages, or `file://` contexts.
+- **Requires a secure context (HTTPS, or localhost).** All decryption goes
+  through the Web Crypto API (`crypto.subtle`), which browsers expose only in
+  secure contexts. The script therefore activates on `https://` pages and on
+  `http://localhost` / `http://127.0.0.1`, but **not on plain `http://` pages**
+  (a real domain over HTTP), blank tabs, browser-internal pages, or `file://`
+  contexts. On unsupported pages it stays dormant rather than failing at
+  unlock.
 
 See [Limitations / non-goals](#limitations--non-goals) and
 [Security notes](#security-notes) below for the detailed treatment.
@@ -107,7 +111,8 @@ Output: `dist/keepass.user.js` (~110 KB, includes inlined Argon2 WASM).
 2. Open `dist/keepass.user.js` in your browser; Tampermonkey should offer to
    install it. Or copy-paste the file contents into a new Tampermonkey
    userscript.
-3. Open any HTTP(S) page and use the Tampermonkey menu:
+3. Open any `https://` page (or `http://localhost`) and use the Tampermonkey
+   menu:
    - **Open KeePass** — opens the panel
    - **Sync now** — manual fetch
    - **Lock** — drops in-memory keys
