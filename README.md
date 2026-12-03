@@ -177,10 +177,13 @@ live 6-digit code with a countdown ring. Steam guard codes are detected via
 - **No keyfile support.** Password-only unlock.
 - **One database** at a time (the configured URL).
 - **Strict-CSP sites need a permissive site for the first unlock.** Argon2
-  runs in a Web Worker spawned from a `blob:` URL. Sites whose CSP forbids
-  `worker-src blob:` (or whose Trusted Types refuse blob: script URLs)
-  cannot perform the first decrypt. Once any tab has done it, the AES cache
-  takes over and strict-CSP sites work fine.
+  runs in a Web Worker spawned from a `blob:` URL, and its WASM has to be
+  compiled inside that worker. Sites whose CSP forbids `worker-src blob:`,
+  forbids WebAssembly (`'wasm-unsafe-eval'` missing from `script-src`), or
+  whose Trusted Types refuse blob: script URLs cannot perform the first
+  decrypt — the unlock fails with a message naming the blocking directive
+  instead of a generic error. Once any tab has done it, the AES cache takes
+  over and strict-CSP sites work fine.
 - Fetch is `GM_xmlhttpRequest` and uses the network freely; it's your
   responsibility to host the KDBX somewhere reasonable (private gist, S3
   signed URL, etc.).

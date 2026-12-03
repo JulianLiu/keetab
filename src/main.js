@@ -4,6 +4,7 @@ import { config, getCachedKdbx, base64ToArrayBuffer, aesEncryptString, aesDecryp
 import * as session from './session.js';
 import { syncOnce, looksLikeKdbx, bufferPreview } from './sync.js';
 import { decryptKdbx, serializeEntries, deserializeEntries } from './kdbx.js';
+import { releaseArgon2 } from './argon2-loader.js';
 import * as panel from './ui/panel.js';
 
 function gmNotify(text, title) {
@@ -279,6 +280,9 @@ function installMenu() {
   session.initSession();
   installMenu();
   installHotkey();
+  // The Argon2 worker is normally torn down right after each decrypt; make
+  // sure a page that is frozen or restored from bfcache doesn't keep one alive.
+  window.addEventListener('pagehide', releaseArgon2);
   // NOTE: no eager decrypt on bootstrap. Argon2 KDBX4 unlocks are expensive
   // (0.5–3 s + ~64 MB) and this script runs on every page. We only decrypt
   // when the user actually opens the panel.

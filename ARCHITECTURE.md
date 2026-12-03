@@ -151,13 +151,29 @@ Cross-tab session management plus per-tab in-memory state. Exports:
 
 Spawns the Argon2 Worker, registers a Trusted Types policy if needed, and
 wires `kdbxweb.CryptoEngine.setArgon2Impl` to a `postMessage`-based hash
-function. Exports a single function:
+function. Exports:
 
 - `ensureArgon2Wired()` — idempotent. First call spawns the worker and
-  installs the impl; later calls are no-ops.
+  installs the impl; later calls are no-ops while a worker is alive.
+- `releaseArgon2()` — terminates the worker (and frees its ~80 MB WASM heap)
+  once no hash is in flight. `decryptKdbx` calls it in a `finally`, and
+  `main.js` on `pagehide`.
 
 The Argon2 UMD source is inlined as a JSON-encoded string at build time
 via the `__ARGON2_BUNDLED_JS__` placeholder.
+
+Worker failure handling (all three modes verified against headless Chrome):
+
+| Failure | Signal | Result |
+| --- | --- | --- |
+| CSP forbids `worker-src blob:` | `error` event with **no message** | Classified via the page's `securitypolicyviolation` report; names the directive |
+| CSP forbids WebAssembly (no `'wasm-unsafe-eval'`) | nothing on the main thread — emscripten aborts in an unhandled rejection | Worker-side `unhandledrejection` is forwarded as a `fatal` message, so the hash rejects instead of hanging |
+| Trusted Types refuses the blob URL | `new Worker()` throws | Existing CSP-specific error |
+
+On top of that: every request has a 120 s timeout (a hung worker is killed and
+replaced), a dead worker is respawned and the request retried exactly once,
+`messageerror` rejects instead of hanging, and Argon2 version `0x10` is
+rejected up front because the bundled argon2-browser hardcodes `0x13`.
 
 ### `src/kdbx.js`
 

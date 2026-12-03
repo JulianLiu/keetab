@@ -80,6 +80,16 @@ You probably don't have to. But if you do:
   rearrange, double-check that `self.argon2` is defined before the
   message listener runs (the UMD assigns synchronously, so this is
   currently safe).
+- Keep the `unhandledrejection` forwarder in the Worker source. It is the
+  only signal you get when the page CSP blocks WebAssembly: emscripten
+  aborts in a promise nobody awaits and the main thread is told nothing,
+  so without it the unlock hangs on the spinner forever.
+- `releaseArgon2()` may only kill a worker when no hash is in flight. Count
+  in-flight hashes where kdbxweb calls the impl (synchronously), not inside
+  `post()` — anything after an `await` leaves a window where a release kills
+  a worker a request is about to use.
+- Re-verify with the three CSP cases in D-007 (permissive page,
+  `worker-src 'self'`, `worker-src blob:` without `'wasm-unsafe-eval'`).
 
 ### Touch the AES cache format
 
@@ -131,7 +141,7 @@ src/main.js          ~270 lines  glue everything together; the orchestrator
 src/storage.js       ~190 lines  GM_*, AES helpers, defaults
 src/sync.js          ~160 lines  HTTP, conditional GET, magic-byte check
 src/session.js       ~220 lines  cross-tab session + leader election
-src/argon2-loader.js ~165 lines  Worker(blob:) + Trusted Types
+src/argon2-loader.js ~300 lines  Worker(blob:) + Trusted Types + failure classification
 src/kdbx.js          ~200 lines  decrypt + serialize for AES cache
 src/matcher.js       ~95  lines  URL ranking (port from Tusk)
 src/otp.js           ~125 lines  TOTP/HOTP/Steam (port from Tusk)

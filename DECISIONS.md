@@ -188,11 +188,33 @@ neither eval nor spawn the worker. The error message names this; users
 must perform the first unlock on a permissive site, after which the AES
 cache (D-009) covers strict-CSP sites.
 
+**Failure classification (v0.3.0).** The three ways the Worker can fail were
+verified against headless Chrome, and only one of them produced a usable
+error:
+
+| Page CSP | What Chrome does | Handling |
+| --- | --- | --- |
+| no `blob:` in `worker-src` | `new Worker()` succeeds, then an `error` event with an **empty message** | Correlate with the document's `securitypolicyviolation` event and name the directive. Previously this surfaced as the useless "Argon2 worker crashed". |
+| `worker-src blob:` but no `'wasm-unsafe-eval'` in `script-src` | Worker starts, emscripten aborts inside an unhandled promise rejection, **nothing** reaches the main thread | Forward worker-side `unhandledrejection` as a `fatal` message. Previously the unlock hung on the spinner forever. |
+| Trusted Types refuses the blob URL | `new Worker()` throws | Already handled. |
+
+Also: a 120 s per-request timeout (hung worker is killed and replaced), one
+automatic respawn + retry per request so a transient death is invisible, and
+`messageerror` now rejects instead of leaving the request pending.
+
+**Memory.** The worker is terminated as soon as no hash is in flight
+(`releaseArgon2()`, called from `decryptKdbx`'s `finally` and on `pagehide`)
+so a tab that has unlocked doesn't hold the ~80 MB WASM heap until it closes.
+The in-flight counter is incremented synchronously when kdbxweb calls the
+impl — counting inside `post()` would leave a window where a release kills a
+worker a request is about to use.
+
 **Files.** `src/argon2-loader.js`.
 
-**Open question.** If we ever encounter a site that also forbids
-WebAssembly via `wasm-unsafe-eval`, even the Worker fallback fails. No
-fix is currently planned; document and accept.
+**Resolved open question.** A site that forbids WebAssembly via
+`wasm-unsafe-eval` used to hang with no error. It now fails with the actual
+CSP message; there is still no way to run Argon2 there, so the first unlock
+must happen on a permissive site.
 
 ---
 

@@ -25,6 +25,7 @@ const state = {
 let lastActivity = Date.now();
 const listeners = new Set();
 let valueWatcherStop = null;
+let dbWatcherStop = null;
 
 // ---- helpers ----------------------------------------------------------------
 
@@ -184,10 +185,23 @@ function startValueWatcher() {
   });
 }
 
+function startDbWatcher() {
+  // cache.sha256Notification: written by whichever tab completed a sync, so
+  // every other tab can re-decrypt against the new bytes. `remote === false`
+  // means we wrote it ourselves and already re-decrypted locally.
+  if (dbWatcherStop) dbWatcherStop();
+  dbWatcherStop = onValueChange('cache.sha256Notification', (newVal, _oldVal, remote) => {
+    if (remote === false) return;
+    if (!newVal || typeof newVal !== 'object' || !newVal.sha256) return;
+    emit({ type: 'db-updated', sha256: newVal.sha256, ts: newVal.ts });
+  });
+}
+
 export function initSession() {
   startActivityTracking();
   startIdleWatcher();
   startValueWatcher();
+  startDbWatcher();
   writeHeartbeat();
   setInterval(writeHeartbeat, HEARTBEAT_MS);
   window.addEventListener('beforeunload', removeHeartbeat);
@@ -195,22 +209,4 @@ export function initSession() {
 
 export function hasSharedPassword() {
   return !!getSharedPassword();
-}
-
-// Probe at startup whether another tab has already unlocked.
-export function adoptSharedPasswordIfAny() {
-  const pwd = getSharedPassword();
-  if (!pwd) return null;
-  const minutes = +config.get('cfg.idleLockMinutes') || 0;
-  if (minutes > 0) {
-    const last = +config.get('session.lastActivity') || 0;
-    if (last && Date.now() - last >= minutes * 60_000) {
-      // Stale shared session; clear it.
-      config.set('session.masterPassword', '');
-      config.set('session.unlockedAt', 0);
-      config.set('session.lastActivity', 0);
-      return null;
-    }
-  }
-  return pwd;
 }

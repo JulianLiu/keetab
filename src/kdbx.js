@@ -2,7 +2,7 @@
 // Adapted from Tusk/services/keepassService.js and keepassReference.js
 // (kdbxweb-based; works for KDBX3 and KDBX4 once Argon2 is wired).
 
-import { ensureArgon2Wired } from './argon2-loader.js';
+import { ensureArgon2Wired, releaseArgon2 } from './argon2-loader.js';
 
 function camel(str) {
   return str
@@ -135,20 +135,27 @@ export function resolveValue(entry, fieldName, allEntries) {
 export async function decryptKdbx(buffer, masterPassword) {
   const kdbxweb = globalThis.kdbxweb;
   if (!kdbxweb) throw new Error('kdbxweb not loaded');
-  await ensureArgon2Wired();
-  const creds = new kdbxweb.Credentials(
-    kdbxweb.ProtectedValue.fromString(masterPassword || ''),
-    null
-  );
-  await creds.ready;
-  const db = await kdbxweb.Kdbx.load(buffer, creds);
-  const entries = flattenGroups(db.groups);
-  const versionMajor = db.header && db.header.versionMajor;
-  const meta = {
-    name: (db.meta && db.meta.name) || '',
-    versionMajor,
-  };
-  return { entries, meta };
+  try {
+    await ensureArgon2Wired();
+    const creds = new kdbxweb.Credentials(
+      kdbxweb.ProtectedValue.fromString(masterPassword || ''),
+      null
+    );
+    await creds.ready;
+    const db = await kdbxweb.Kdbx.load(buffer, creds);
+    const entries = flattenGroups(db.groups);
+    const versionMajor = db.header && db.header.versionMajor;
+    const meta = {
+      name: (db.meta && db.meta.name) || '',
+      versionMajor,
+    };
+    return { entries, meta };
+  } finally {
+    // Argon2 is done either way; tear the worker down so this tab doesn't hold
+    // its ~80 MB WASM heap until the tab is closed. Deferred automatically if
+    // another decrypt is still in flight.
+    releaseArgon2();
+  }
 }
 
 // ---- Serialize / deserialize for the AES cache -----------------------------
