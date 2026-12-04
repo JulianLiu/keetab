@@ -2,7 +2,7 @@
 // Adapted from Tusk/services/keepassService.js and keepassReference.js
 // (kdbxweb-based; works for KDBX3 and KDBX4 once Argon2 is wired).
 
-import * as kdbxweb from 'kdbxweb';
+import kdbxweb from 'kdbxweb';
 import { ensureArgon2Wired, releaseArgon2 } from './argon2-loader.js';
 
 function camel(str) {

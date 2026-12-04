@@ -343,15 +343,23 @@ Leader tab fires its setInterval, or any tab clicks Sync now
 
 1. Bundles `@noble/hashes`' three Argon2 variants into a self-contained IIFE
    (global `nobleArgon2`, minified, ~14 KB) for the Worker.
-2. Reads `src/metadata.txt` (the userscript header).
-3. Runs esbuild on `src/main.js` with `format: 'iife'`, browser target,
-   `loader: { '.css': 'text' }`, no minification. The main bundle imports
+2. Bundles `kdbxweb` into a minified IIFE (~136 KB), with its Node-only
+   externals (`crypto`, `@xmldom/xmldom`) aliased to throwing shims in
+   `src/shims/`.
+3. Reads `src/metadata.txt` (the userscript header).
+4. Runs esbuild on `src/main.js` with `format: 'iife'`, browser target,
+   `loader: { '.css': 'text' }`, no minification, and `kdbxweb` aliased to the
+   placeholder module `src/shims/kdbxweb-module.js`. The main bundle imports
    noble directly so the main-thread fallback needs no eval and no network.
-4. Replaces the placeholder `"__ARGON2_WORKER_JS__"` (or single-quoted)
-   in the bundled output with `JSON.stringify(<worker payload>)`.
-5. Prepends `metadata.txt` to produce `dist/keepass.user.js`.
+5. Splices both payloads into the bundled output by replacing their
+   placeholders — `"__KDBXWEB_MODULE__"` with the kdbxweb IIFE *expression*
+   and `"__ARGON2_WORKER_JS__"` with `JSON.stringify(<worker payload>)`.
+   Splicing (rather than letting esbuild bundle kdbxweb) is what keeps it
+   minified: the main pass runs with `minify: false` and re-prints every
+   module it bundles, which inflated kdbxweb from 136 KB to ~225 KB.
+6. Prepends `metadata.txt` to produce `dist/keepass.user.js` (~254 KB).
 
-Dev dependencies: `esbuild` and `@noble/hashes`.
+Dev dependencies: `esbuild`, `@noble/hashes`, `kdbxweb`.
 
 ## Threat model snapshot
 

@@ -39,7 +39,7 @@ const ARGON2_WORKER_JS = '__ARGON2_WORKER_JS__';
 // Imported statically so the main-thread fallback needs no eval and no
 // network; the worker gets its own copy inlined by build.mjs.
 import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js';
-import * as kdbxweb from 'kdbxweb';
+import kdbxweb from 'kdbxweb';
 
 const mainThreadArgon2 = { argon2d, argon2i, argon2id };
 

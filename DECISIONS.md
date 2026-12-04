@@ -78,12 +78,30 @@ script has **no** `@require` and makes no third-party requests, ever.
 - Removes a supply-chain path: a compromised CDN response could no longer
   swap out the crypto library.
 
-**Trade-off.** The script grows from ~118 KB to ~342 KB, of which 136 KB is
-minified kdbxweb. That is parse cost on every matched page. Mitigations:
-kdbxweb is pre-minified (322 KB → 136 KB) while our own source stays readable,
-and the script only *parses* on a match — the expensive work (Argon2) stays
-lazy. If this ever matters more than self-containment, the escape hatch is to
-re-introduce a single `@require` for kdbxweb and drop it from `build.mjs`.
+**Trade-off — and why it is smaller than it looks.** The script is ~254 KB, of
+which 136 KB is minified kdbxweb. Two things make that a *smaller* per-page
+payload than what came before:
+
+- Tampermonkey prepends `@require`'d code to the userscript on **every**
+  injection, so before v0.5.0 each page parsed ~118 KB of our script *plus*
+  the 314 KB unminified `kdbxweb.js` from the CDN — ~432 KB in total. The
+  bundled script is ~254 KB, because bundling let us minify kdbxweb
+  (322 KB → 136 KB).
+- Measured parse + execute of the whole file in headless Chrome: **~2.4 ms**
+  median, i.e. a seventh of one 16.7 ms frame. Fully minifying everything
+  would only buy ~0.3 ms more (209 KB, ~2.1 ms), so it is not worth losing
+  the readable installed script.
+
+**Keeping kdbxweb minified.** v0.5.0 got this wrong: it pre-built kdbxweb
+minified and handed it to the main esbuild pass, which re-printed it
+unminified (136 KB → ~225 KB, 15 newlines → 5595). v0.5.1 splices the
+minified IIFE in verbatim through a placeholder
+(`src/shims/kdbxweb-module.js`), the same trick used for the Worker payload.
+
+If size ever matters more than self-containment, the escape hatch is to
+re-introduce a single `@require` for kdbxweb — `@require`ing
+`kdbxweb.min.js` instead of `kdbxweb.js` would land at roughly the same
+per-page size as today, just with the CDN dependency back.
 
 **kdbxweb's Node externals.** Its UMD build `require`s Node's `crypto` and
 `@xmldom/xmldom`. Both are used only in fallbacks that cannot run in a

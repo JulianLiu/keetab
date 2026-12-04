@@ -190,10 +190,11 @@ freely:
 - **OPFS-backed cache** instead of `GM_setValue` for the encrypted KDBX
   bytes — would scale better for >5 MB databases. Tampermonkey's
   `GM_setValue` is fine for typical KDBX sizes (low-MB).
-- **Smaller bundle.** The script is now ~342 KB, of which 136 KB is minified
-  kdbxweb. If that ever matters, the options are: minify the whole file
-  (currently off so the installed script stays grep-able), tree-shake kdbxweb
-  from its TypeScript sources instead of the UMD build, or re-introduce a
-  single `@require` for kdbxweb (see D-003).
+- **Smaller bundle.** The script is ~254 KB, of which 136 KB is minified
+  kdbxweb (spliced in verbatim — see D-003; letting esbuild bundle it
+  re-prints it unminified at ~225 KB). If size ever matters, the options are:
+  minify the whole file (~209 KB, ~0.3 ms faster, loses grep-ability),
+  tree-shake kdbxweb from its TypeScript sources instead of the UMD build, or
+  re-introduce a single `@require` for `kdbxweb.min.js`.
 - **Stronger cache crypto.** If D-005 ever changes to no-persist of the
   master password, see D-016 for the parameters that need to be revisited.

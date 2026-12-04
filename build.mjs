@@ -15,6 +15,7 @@ const metadata = readFileSync(resolve(root, 'src/metadata.txt'), 'utf8');
 const TARGETS = ['chrome100', 'firefox100', 'safari16'];
 
 const ARGON2_PLACEHOLDER_RE = /"__ARGON2_WORKER_JS__"|'__ARGON2_WORKER_JS__'/;
+const KDBXWEB_PLACEHOLDER_RE = /"__KDBXWEB_MODULE__"|'__KDBXWEB_MODULE__'/;
 
 // kdbxweb's UMD build requires Node's `crypto` and `@xmldom/xmldom` as
 // externals. Both are only used in fallbacks that cannot run in a browser, so
@@ -26,12 +27,15 @@ const KDBXWEB_ALIASES = {
 
 // ---- kdbxweb, pre-built and minified ---------------------------------------
 // Our own source stays unminified so the installed script is readable, but
-// kdbxweb is 322 KB of generated code that nobody audits by eye — minifying
-// just that part saves ~185 KB of parse time on every page load.
+// kdbxweb is 322 KB of generated code that nobody audits by eye. It is built
+// separately and spliced in verbatim at the end (see KDBXWEB_PLACEHOLDER_RE):
+// bundling it through the main build would make esbuild re-print it unminified
+// and inflate it back to ~225 KB.
 const kdbxwebPrebuilt = await build({
   entryPoints: [resolve(root, 'node_modules/kdbxweb/dist/kdbxweb.js')],
   bundle: true,
-  format: 'cjs',
+  format: 'iife',
+  globalName: 'kdbxweb',
   target: TARGETS,
   platform: 'browser',
   write: false,
@@ -40,19 +44,16 @@ const kdbxwebPrebuilt = await build({
   alias: KDBXWEB_ALIASES,
 });
 
-const kdbxwebPlugin = {
-  name: 'kdbxweb-prebuilt',
-  setup(b) {
-    b.onResolve({ filter: /^kdbxweb$/ }, () => ({
-      path: 'kdbxweb',
-      namespace: 'kdbxweb-prebuilt',
-    }));
-    b.onLoad({ filter: /.*/, namespace: 'kdbxweb-prebuilt' }, () => ({
-      contents: kdbxwebPrebuilt.outputFiles[0].text,
-      loader: 'js',
-    }));
-  },
-};
+// `var kdbxweb=(()=>{…})();` -> `(()=>{…})()`, an expression we can splice in.
+const kdbxwebText = kdbxwebPrebuilt.outputFiles[0].text.trim();
+const KDBXWEB_IIFE_PREFIX = 'var kdbxweb=';
+if (!kdbxwebText.startsWith(KDBXWEB_IIFE_PREFIX)) {
+  console.error('Unexpected kdbxweb IIFE shape; expected it to start with "' + KDBXWEB_IIFE_PREFIX + '".');
+  process.exit(1);
+}
+const kdbxwebExpression = kdbxwebText
+  .slice(KDBXWEB_IIFE_PREFIX.length)
+  .replace(/;+$/, '');
 
 // ---- argon2 payload for the Worker -----------------------------------------
 // The Worker can't import from the main bundle, and we must not eval, so it
@@ -88,7 +89,9 @@ const result = await build({
   legalComments: 'none',
   minify: false,
   sourcemap: false,
-  plugins: [kdbxwebPlugin],
+  alias: {
+    kdbxweb: resolve(root, 'src/shims/kdbxweb-module.js'),
+  },
   define: {
     'process.env.NODE_ENV': '"production"',
   },
@@ -106,7 +109,15 @@ if (!ARGON2_PLACEHOLDER_RE.test(bundled)) {
   console.error('Argon2 worker placeholder not found in bundled output. Check src/argon2-loader.js.');
   process.exit(1);
 }
-bundled = bundled.replace(ARGON2_PLACEHOLDER_RE, () => argon2Literal);
+if (!KDBXWEB_PLACEHOLDER_RE.test(bundled)) {
+  console.error('kdbxweb placeholder not found in bundled output. Check src/shims/kdbxweb-module.js.');
+  process.exit(1);
+}
+// Function replacers: the payloads contain `$` sequences that String.replace
+// would otherwise interpret as substitution patterns.
+bundled = bundled
+  .replace(KDBXWEB_PLACEHOLDER_RE, () => '(' + kdbxwebExpression + ')')
+  .replace(ARGON2_PLACEHOLDER_RE, () => argon2Literal);
 
 const final = metadata.trim() + '\n\n' + bundled;
 mkdirSync(resolve(root, 'dist'), { recursive: true });
@@ -115,6 +126,6 @@ writeFileSync(resolve(root, 'dist/keepass.user.js'), final);
 console.log(
   'Built dist/keepass.user.js (' +
   Math.round(final.length / 1024) + ' KB; kdbxweb: ' +
-  Math.round(kdbxwebPrebuilt.outputFiles[0].text.length / 1024) + ' KB; argon2 worker payload: ' +
+  Math.round(kdbxwebText.length / 1024) + ' KB; argon2 worker payload: ' +
   Math.round(argon2WorkerJs.length / 1024) + ' KB)'
 );

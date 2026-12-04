@@ -108,7 +108,7 @@ npm install
 npm run build
 ```
 
-Output: `dist/keepass.user.js` (~342 KB — fully self-contained: Argon2,
+Output: `dist/keepass.user.js` (~254 KB — fully self-contained: Argon2,
 kdbxweb and all UI code are inlined, so there is no `@require` and no
 third-party request at install or at runtime).
 
