@@ -52,14 +52,16 @@ delivered to every tab/origin running this userscript.
             ┌─────────────────────────────────┐
             │   src/argon2-loader.js          │
             │   Worker(blob:) + Trusted Types │
+            │   main-thread fallback          │
             │   wires kdbxweb crypto engine   │
             └─────────────────────────────────┘
                             │
                             ▼
                   ┌──────────────────┐
-                  │ vendor/argon2-   │
-                  │ bundled.min.js   │
-                  │ (inlined string) │
+                  │ @noble/hashes    │
+                  │ argon2 (pure JS) │
+                  │ worker payload + │
+                  │ main bundle      │
                   └──────────────────┘
 
 Externals:
@@ -149,31 +151,32 @@ Cross-tab session management plus per-tab in-memory state. Exports:
 
 ### `src/argon2-loader.js`
 
-Spawns the Argon2 Worker, registers a Trusted Types policy if needed, and
-wires `kdbxweb.CryptoEngine.setArgon2Impl` to a `postMessage`-based hash
-function. Exports:
+Provides Argon2 to kdbxweb. Uses `@noble/hashes` (pure JS, no WASM) in a
+dedicated Worker, and falls back to the main thread when the page forbids a
+`blob:` Worker. Exports:
 
-- `ensureArgon2Wired()` — idempotent. First call spawns the worker and
-  installs the impl; later calls are no-ops while a worker is alive.
-- `releaseArgon2()` — terminates the worker (and frees its ~80 MB WASM heap)
-  once no hash is in flight. `decryptKdbx` calls it in a `finally`, and
-  `main.js` on `pagehide`.
+- `ensureArgon2Wired()` — idempotent; installs the kdbxweb impl.
+- `releaseArgon2()` — terminates the worker once no hash is in flight.
+  `decryptKdbx` calls it in a `finally`, `main.js` on `pagehide`.
 
-The Argon2 UMD source is inlined as a JSON-encoded string at build time
-via the `__ARGON2_BUNDLED_JS__` placeholder.
+The Worker source (a 14 KB IIFE of noble's three Argon2 variants plus a
+`postMessage` handler) is inlined as a JSON-encoded string at build time via
+the `__ARGON2_WORKER_JS__` placeholder. The main bundle imports noble
+directly so the main-thread fallback needs neither `eval` nor the network.
 
-Worker failure handling (all three modes verified against headless Chrome):
+Argon2 runs off the main thread whenever the page allows a Worker. Both
+Argon2 versions are supported (0x13 and the legacy 0x10).
 
-| Failure | Signal | Result |
+Failure handling:
+
+| Situation | Signal | Result |
 | --- | --- | --- |
-| CSP forbids `worker-src blob:` | `error` event with **no message** | Classified via the page's `securitypolicyviolation` report; names the directive |
-| CSP forbids WebAssembly (no `'wasm-unsafe-eval'`) | nothing on the main thread — emscripten aborts in an unhandled rejection | Worker-side `unhandledrejection` is forwarded as a `fatal` message, so the hash rejects instead of hanging |
-| Trusted Types refuses the blob URL | `new Worker()` throws | Existing CSP-specific error |
+| CSP forbids `worker-src blob:` | `error` event with **no message** | Classified via `securitypolicyviolation`; hash runs on the main thread (page freezes for the hash duration) |
+| Trusted Types refuses the blob URL | `new Worker()` throws | Same main-thread fallback |
+| Worker dies / fatals | `error` with a message, or a forwarded `fatal` | One retry on a fresh worker, then main-thread fallback |
+| Worker silent for 120 s | request timeout | Reported; **no** fallback (may just be an expensive KDF) |
+| Bad KDF parameters | Argon2 error from the worker | Reported; never retried or fallen back on |
 
-On top of that: every request has a 120 s timeout (a hung worker is killed and
-replaced), a dead worker is respawned and the request retried exactly once,
-`messageerror` rejects instead of hanging, and Argon2 version `0x10` is
-rejected up front because the bundled argon2-browser hardcodes `0x13`.
 
 ### `src/kdbx.js`
 
@@ -339,15 +342,17 @@ Leader tab fires its setInterval, or any tab clicks Sync now
 
 `build.mjs` is the single build script. It:
 
-1. Reads `vendor/argon2-bundled.min.js` (the UMD file with embedded WASM).
+1. Bundles `@noble/hashes`' three Argon2 variants into a self-contained IIFE
+   (global `nobleArgon2`, minified, ~14 KB) for the Worker.
 2. Reads `src/metadata.txt` (the userscript header).
 3. Runs esbuild on `src/main.js` with `format: 'iife'`, browser target,
-   `loader: { '.css': 'text' }`, no minification.
-4. Replaces the placeholder `"__ARGON2_BUNDLED_JS__"` (or single-quoted)
-   in the bundled output with `JSON.stringify(<argon2 source>)`.
+   `loader: { '.css': 'text' }`, no minification. The main bundle imports
+   noble directly so the main-thread fallback needs no eval and no network.
+4. Replaces the placeholder `"__ARGON2_WORKER_JS__"` (or single-quoted)
+   in the bundled output with `JSON.stringify(<worker payload>)`.
 5. Prepends `metadata.txt` to produce `dist/keepass.user.js`.
 
-esbuild is currently the only npm dev dependency.
+Dev dependencies: `esbuild` and `@noble/hashes`.
 
 ## Threat model snapshot
 

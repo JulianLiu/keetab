@@ -36,26 +36,30 @@ mandatory for any modern KeePass database.
 
 **Alternatives.**
 
-- KDBX3-only (smaller bundle, no WASM).
-- Pure-JS Argon2 (slow, no WASM gate).
+- KDBX3-only (smaller bundle, no Argon2 at all).
+- WASM Argon2 (`argon2-browser`).
 
 **Reasons.**
 
 - Modern KeePass defaults to KDBX4 with Argon2; KDBX3-only would alienate
   most users.
-- Pure-JS Argon2 is 5–10× slower; the UX cost was unacceptable.
-- WASM is universally supported in target browsers.
+- "Pure-JS Argon2 is 5–10× slower" was the original objection. Measured in
+  headless Chrome with @noble/hashes it is **1.7×** slower than
+  argon2-browser's WASM (278 ms vs 161 ms at 64 MiB / t=2; 1705 ms vs 850 ms
+  at 256 MiB / t=3 / p=2). Both are imperceptible for an unlock, so the
+  trade-off in D-010 is worth taking.
 
-**Implementation.** `argon2-browser` 1.18.0 (UMD with embedded base64
-WASM) is inlined at build time. See D-007 for the runtime loading
-mechanism.
+**Implementation.** `@noble/hashes` 2.4.0 (pure JS, no WASM) — see D-010.
+Supersedes `argon2-browser` 1.18.0, which was unmaintained, 45 KB, needed
+`'wasm-unsafe-eval'`, and silently computed Argon2 **v0x13** for databases
+asking for the legacy **v0x10**.
 
 ---
 
 ## D-003 — Inlined argon2 (instead of CDN @require)
 
-**Choice.** Embed `vendor/argon2-bundled.min.js` (45 KB) into the final
-userscript at build time.
+**Choice.** Embed the Argon2 implementation into the final userscript at build
+time rather than pulling it from a CDN with `@require`.
 
 **Alternatives.**
 
@@ -163,7 +167,7 @@ PBKDF2 + AES-GCM in steady state.
 
 ## D-007 — Argon2 in a Web Worker (not eval / new Function)
 
-**Choice.** Spawn the Argon2 UMD bundle in a dedicated Web Worker via
+**Choice.** Spawn the Argon2 implementation in a dedicated Web Worker via
 `Worker(URL.createObjectURL(new Blob([src])))`. Register a Trusted Types
 policy named `keepass-userscript-argon2` to vouch for the blob URL.
 
@@ -183,19 +187,13 @@ Workers run with their own CSP context (worker-src + the worker's own
 inherited CSP for blob:), so they sidestep `unsafe-eval`. The TT policy
 covers the URL pass-through.
 
-**Failure mode.** Sites that disallow `worker-src blob:` *and* TT can
-neither eval nor spawn the worker. The error message names this; users
-must perform the first unlock on a permissive site, after which the AES
-cache (D-009) covers strict-CSP sites.
-
-**Failure classification (v0.3.0).** The three ways the Worker can fail were
-verified against headless Chrome, and only one of them produced a usable
-error:
+**Failure classification (v0.3.0).** The ways the Worker can fail were
+verified against headless Chrome:
 
 | Page CSP | What Chrome does | Handling |
 | --- | --- | --- |
 | no `blob:` in `worker-src` | `new Worker()` succeeds, then an `error` event with an **empty message** | Correlate with the document's `securitypolicyviolation` event and name the directive. Previously this surfaced as the useless "Argon2 worker crashed". |
-| `worker-src blob:` but no `'wasm-unsafe-eval'` in `script-src` | Worker starts, emscripten aborts inside an unhandled promise rejection, **nothing** reaches the main thread | Forward worker-side `unhandledrejection` as a `fatal` message. Previously the unlock hung on the spinner forever. |
+| `worker-src blob:` but no `'wasm-unsafe-eval'` in `script-src` | Worker starts, emscripten aborts inside an unhandled promise rejection, **nothing** reaches the main thread | Forward worker-side `unhandledrejection` as a `fatal` message. Previously the unlock hung on the spinner forever. **Row removed in v0.4.0** — D-010 drops WASM, so this class of failure no longer exists. |
 | Trusted Types refuses the blob URL | `new Worker()` throws | Already handled. |
 
 Also: a 120 s per-request timeout (hung worker is killed and replaced), one
@@ -204,33 +202,81 @@ automatic respawn + retry per request so a transient death is invisible, and
 
 **Memory.** The worker is terminated as soon as no hash is in flight
 (`releaseArgon2()`, called from `decryptKdbx`'s `finally` and on `pagehide`)
-so a tab that has unlocked doesn't hold the ~80 MB WASM heap until it closes.
+so a tab that has unlocked doesn't hold the working memory until it closes.
 The in-flight counter is incremented synchronously when kdbxweb calls the
 impl — counting inside `post()` would leave a window where a release kills a
 worker a request is about to use.
 
 **Files.** `src/argon2-loader.js`.
 
-**Resolved open question.** A site that forbids WebAssembly via
-`wasm-unsafe-eval` used to hang with no error. It now fails with the actual
-CSP message; there is still no way to run Argon2 there, so the first unlock
-must happen on a permissive site.
+**Superseded in part by D-010.** A site that forbids `worker-src blob:` no
+longer blocks the first unlock: v0.4.0 hashes on the main thread instead.
 
 ---
 
-## D-008 — Inline base64 WASM, no runtime fetch
+## D-008 — No runtime fetch for crypto
 
-The argon2 UMD detects environment (`typeof importScripts === 'function'`
-in workers) and falls through to `A.argon2 = I()`. Inside the worker
-that's `self.argon2`. The bundled UMD has the WASM embedded as base64
-and uses it as `Module.wasmBinary`, so it does not attempt a runtime
-`fetch('argon2.wasm')`. We verified this empirically; in Node it failed
-because the bundle takes the CommonJS branch and tries `fs.readFileSync`,
-but in a real browser worker it succeeds.
+Superseded by D-010: there is no WASM any more, so there is nothing to fetch
+or instantiate. The property this decision protected still holds — the
+userscript makes **zero** network requests at runtime for crypto — because
+@noble/hashes is bundled into both the main bundle and the worker payload at
+build time.
 
-This means we need *zero* network requests at runtime for crypto, which
-is what makes operation on strict-CSP / offline pages possible (after
-the initial unlock).
+---
+
+## D-010 — @noble/hashes instead of argon2-browser, plus a main-thread fallback
+
+**Choice.** Replace `argon2-browser` 1.18.0 with `@noble/hashes` 2.4.0
+(pure JS, no WASM), and fall back to hashing on the main thread when the
+page will not allow a `blob:` Worker.
+
+**Why we changed.** Three problems with argon2-browser, all confirmed:
+
+1. **It silently ignores the Argon2 version.** Its `hash()` hardcodes
+   `_argon2_hash_ext(…, 19)`, so a KDBX4 whose header asks for legacy
+   **v0x10** derives the wrong key. Verified against the reference C
+   implementation: for identical inputs the bundle returns the v0x13 hash,
+   and a real v0x10 KDBX4 fixture fails to open with `Error InvalidKey`.
+2. **WASM needs `'wasm-unsafe-eval'`** in the page's `script-src`, and a
+   `blob:` Worker inherits the creator's CSP. On those sites the worker
+   started and then died in an unhandled rejection with nothing reported —
+   an unlock that hung forever (D-007).
+3. **Unmaintained and bigger.** Last release 1.18.0; 45 KB of vendored
+   minified WASM glue versus 14 KB for the noble worker payload.
+
+**Verification.** 12/12 vectors from the reference C implementation
+(`phc-winner-argon2`, cross-checked against Node's `crypto.argon2` for
+v0x13): 3 types × 2 versions, plus p=2, dkLen=64 and the minimum m=8.
+End-to-end in headless Chrome with real KDBX4 fixtures: both v0x13 and
+v0x10 open, on a permissive page and on a page whose CSP forbids
+`worker-src blob:`.
+
+**Cost.** Measured in headless Chrome: 278 ms vs 161 ms at 64 MiB / t=2,
+1705 ms vs 850 ms at 256 MiB / t=3 / p=2. The bundle carries two copies of
+noble (worker payload + main-thread fallback), so total size is unchanged at
+~118 KB.
+
+**Main-thread fallback.** When the Worker cannot run at all (CSP blocks
+`worker-src blob:`, or Trusted Types refuses the URL), we hash on the main
+thread instead. That turns "cannot unlock on this site" into "the page
+freezes for the duration of the hash" — 288 ms for a default 64 MiB
+database, ~1.7 s for a heavy one. Chosen over the async variant of noble
+deliberately: `argon2idAsync` yields via `scheduler.yield()`, which renders
+2–3 frames but **starves every timer** (measured: 0 timer callbacks during a
+300 ms hash), so it is strictly worse than a clean short freeze.
+
+Fallback rules:
+
+- Worker unavailable (construction throws, or `error` event with no message
+  = CSP-blocked script) → main thread immediately, no respawn.
+- Worker dies / fatals once → retry on a fresh Worker; if that fails too →
+  main thread, and the page stops trying Workers for the rest of its life.
+- Argon2-level error (bad parameters) → reported, never retried or fallen
+  back on.
+- Request timeout → reported, **not** fallen back on: a very expensive KDF
+  would otherwise freeze the page for minutes.
+
+**Files.** `src/argon2-loader.js`, `build.mjs`, `package.json`.
 
 ---
 

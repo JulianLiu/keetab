@@ -72,24 +72,30 @@ new GM API.
 
 You probably don't have to. But if you do:
 
-- Test on a strict-CSP site (github.com is convenient) — see D-007.
-- Worker spawn errors should produce a user-facing message naming the
-  CSP / TT problem rather than a generic "decrypt failed".
-- The Worker source is built by string concatenation:
-  `argon2 UMD source + ;self.addEventListener('message', …)`. If you
-  rearrange, double-check that `self.argon2` is defined before the
-  message listener runs (the UMD assigns synchronously, so this is
-  currently safe).
-- Keep the `unhandledrejection` forwarder in the Worker source. It is the
-  only signal you get when the page CSP blocks WebAssembly: emscripten
-  aborts in a promise nobody awaits and the main thread is told nothing,
-  so without it the unlock hangs on the spinner forever.
+- Read D-010 first: Argon2 is `@noble/hashes` (pure JS), not WASM.
+- Test on a strict-CSP site (github.com is convenient) — see D-007/D-010.
+- The Worker source is built by string concatenation: an IIFE of noble's
+  three Argon2 variants (global `nobleArgon2`) + a `postMessage` handler.
+  If you rearrange it, check `self.nobleArgon2` is defined before the
+  listener runs (the IIFE assigns synchronously, so this is safe today).
+- Keep the `unhandledrejection` forwarder in the Worker source. Without it, a
+  worker that dies asynchronously leaves the main thread waiting until the
+  120 s request timeout.
 - `releaseArgon2()` may only kill a worker when no hash is in flight. Count
   in-flight hashes where kdbxweb calls the impl (synchronously), not inside
   `post()` — anything after an `await` leaves a window where a release kills
   a worker a request is about to use.
-- Re-verify with the three CSP cases in D-007 (permissive page,
-  `worker-src 'self'`, `worker-src blob:` without `'wasm-unsafe-eval'`).
+- Do not "optimise" the main-thread fallback into noble's `*Async` variants:
+  they yield via `scheduler.yield()`, which renders a couple of frames but
+  starves every timer (measured: 0 timer callbacks during a 300 ms hash).
+- If you touch the hashing itself, re-check against the reference C
+  implementation: 3 Argon2 types × versions 0x13/0x10, plus p=2, dkLen=64
+  and m=8. A one-line `argon2ref type t m p hashlen version hexpass hexsalt`
+  harness against `phc-winner-argon2` is enough; Node's `crypto.argon2` is a
+  good cross-check for 0x13 but ignores the version parameter.
+- Re-verify the two CSP cases that matter now: a permissive page, and a page
+  with `worker-src 'self'` (worker blocked → main-thread fallback). The old
+  `'wasm-unsafe-eval'` case no longer exists.
 
 ### Touch the AES cache format
 
@@ -141,7 +147,7 @@ src/main.js          ~270 lines  glue everything together; the orchestrator
 src/storage.js       ~190 lines  GM_*, AES helpers, defaults
 src/sync.js          ~160 lines  HTTP, conditional GET, magic-byte check
 src/session.js       ~220 lines  cross-tab session + leader election
-src/argon2-loader.js ~300 lines  Worker(blob:) + Trusted Types + failure classification
+src/argon2-loader.js ~330 lines  noble Argon2: blob: Worker + main-thread fallback
 src/kdbx.js          ~200 lines  decrypt + serialize for AES cache
 src/matcher.js       ~95  lines  URL ranking (port from Tusk)
 src/otp.js           ~125 lines  TOTP/HOTP/Steam (port from Tusk)
@@ -160,9 +166,9 @@ should be enough.
 - Read the Tusk reference in `Tusk/services/keepassService.js` for KDBX
   parsing details.
 - The kdbxweb library docs are at https://github.com/keeweb/kdbxweb.
-- The argon2-browser library docs are at https://github.com/antelle/argon2-browser
-  (we only consume the bundled UMD version 1.18.0 from
-  `vendor/argon2-bundled.min.js`).
+- Argon2 comes from https://github.com/paulmillr/noble-hashes (`@noble/hashes`,
+  `argon2.js`); see D-010. The reference implementation for test vectors is
+  https://github.com/P-H-C/phc-winner-argon2.
 
 ## Things to add later
 

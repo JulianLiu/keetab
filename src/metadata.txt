@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         KeeTab
 // @namespace    https://github.com/julianliu/keetab
-// @version      0.3.0
+// @version      0.4.0
 // @description  Read-only KeePass password manager backed by a public KDBX URL. Decrypts in memory, exposes search/copy/TOTP via a shadow-DOM panel.
 // @author       julianliu
 // @match        https://*/*

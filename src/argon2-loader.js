@@ -1,40 +1,46 @@
-// Argon2 loader using a dedicated Worker.
+// Argon2 for kdbxweb, in a dedicated Worker where possible.
 //
-// Loading the argon2-browser UMD via runtime `eval` / `new Function` is
-// blocked on sites with strict CSP (`unsafe-eval`) or Trusted Types
-// (e.g. github.com, google.com). Tampermonkey's userscript sandbox does NOT
-// reliably escape those policies on Chromium.
+// Why not `eval` / `new Function`: those are blocked on sites with strict CSP
+// (`unsafe-eval`) or Trusted Types (github.com, google.com, …), and
+// Tampermonkey's userscript sandbox does NOT reliably escape those policies on
+// Chromium. A Worker spawned from a `blob:` URL is the canonical escape hatch.
 //
-// Workers run with their own CSP context, and `Worker(blob:URL)` is the
-// canonical escape hatch. We:
-//   * Embed the argon2 UMD source as a string at build time.
-//   * Build a Worker source that = argon2 UMD + a postMessage hash handler.
-//   * Spawn it via Blob → URL.createObjectURL → Worker.
-//   * If the page enforces Trusted Types, we register a tiny TT policy that
-//     vouches for the blob: URL.
+// Why not WASM: argon2-browser's WASM needs `'wasm-unsafe-eval'` in the page's
+// `script-src`, and a blob: Worker inherits the creator's CSP — so on a large
+// share of real sites the worker starts and then dies inside an unhandled
+// rejection with nothing reported to the main thread. @noble/hashes is pure
+// JS, so the only CSP requirement left is `worker-src blob:`.
 //
-// The argon2 UMD detects the worker context via `typeof importScripts` and
-// falls through to `A.argon2 = I()` where `A = this = self` (the worker
-// global), so `self.argon2` becomes available.
+// So we:
+//   * Build a Worker source = @noble/hashes argon2 (IIFE, inlined at build
+//     time) + a postMessage hash handler.
+//   * Spawn it via Blob → URL.createObjectURL → Worker, registering a tiny
+//     Trusted Types policy for the URL when the page demands one.
+//   * If the Worker cannot run here at all (CSP / Trusted Types), hash on the
+//     main thread instead. That trades a brief page freeze for an unlock that
+//     actually works; it is the only way to open a database on a site that
+//     forbids `worker-src blob:`.
+//   * Terminate the Worker as soon as no hash is in flight, so tabs don't hold
+//     its working memory until they close.
 //
-// Failure modes we must survive (all verified against headless Chrome):
-//   1. Page CSP forbids `worker-src blob:` — `new Worker()` *succeeds*, then
-//      an `error` event arrives with an empty message. Needs classifying,
-//      otherwise the user just sees "worker crashed".
-//   2. Page CSP allows the blob worker but forbids WebAssembly (no
-//      `'wasm-unsafe-eval'` in `script-src`) — emscripten aborts inside an
-//      unhandled promise rejection and *nothing* is delivered to the main
-//      thread. The hash promise would never settle, so we forward worker-side
-//      `unhandledrejection` as a `fatal` message and keep a request timeout.
-//   3. Trusted Types rejects the blob URL — `new Worker()` throws. Already
-//      handled, kept as-is.
-// A dead worker is respawned on the next request (once per request), and the
-// worker is terminated as soon as no hash is in flight so the ~80 MB WASM heap
-// is not retained for the lifetime of the tab.
+// Failure modes handled (all verified against headless Chrome):
+//   1. CSP forbids `worker-src blob:` — `new Worker()` *succeeds*, then an
+//      `error` event arrives with an empty message. Classified via the
+//      document's `securitypolicyviolation` report, then main-thread fallback.
+//   2. Trusted Types refuses the blob URL — `new Worker()` throws. Same
+//      fallback.
+//   3. Worker dies / is killed / never answers — one retry on a fresh Worker,
+//      then a request timeout so the unlock can never hang forever.
 
-// __ARGON2_BUNDLED_JS__ is replaced at build time with a JSON-encoded string
-// of the entire vendor/argon2-bundled.min.js file.
-const ARGON2_BUNDLED_JS = '__ARGON2_BUNDLED_JS__';
+// __ARGON2_WORKER_JS__ is replaced at build time with a JSON-encoded string
+// holding an IIFE bundle of @noble/hashes' argon2 (global `nobleArgon2`).
+const ARGON2_WORKER_JS = '__ARGON2_WORKER_JS__';
+
+// Imported statically so the main-thread fallback needs no eval and no
+// network; the worker gets its own copy inlined by build.mjs.
+import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js';
+
+const mainThreadArgon2 = { argon2d, argon2i, argon2id };
 
 // Per-request ceiling. Deliberately generous: a KDBX with a large memory cost
 // can legitimately take tens of seconds. The point is to never hang forever
@@ -44,6 +50,9 @@ const REQUEST_TIMEOUT_MS = 120_000;
 
 // How long a `securitypolicyviolation` report stays usable for attribution.
 const CSP_ATTRIBUTION_MS = 5_000;
+
+// kdbxweb passes Argon2 type as a number (0=d, 1=i, 2=id).
+const ARGON2_TYPES = { 0: 'argon2d', 1: 'argon2i', 2: 'argon2id' };
 
 let workerInfoPromise = null;
 let currentInfo = null;
@@ -55,14 +64,25 @@ let activeHashes = 0;
 let releaseWhenIdle = false;
 let cspListenerInstalled = false;
 let lastCspViolation = null;
+// Sticky: once this page has proven a blob: Worker is impossible, don't keep
+// spawning (and violating CSP) on every later unlock.
+let workerUnavailable = false;
 
 // Errors that mean "the worker plumbing failed", as opposed to Argon2 itself
-// rejecting the parameters. Only these are retried on a freshly spawned worker.
+// rejecting the parameters.
+//   retriable    — worth one more attempt on a freshly spawned worker
+//   unavailable  — a worker cannot run on this page at all; skip the retry and
+//                  fall back to the main thread immediately
+//   timeout      — the worker was alive but silent. Do NOT fall back: it may
+//                  simply be a very expensive KDF, and repeating it on the main
+//                  thread would freeze the page for minutes.
 class WorkerFailure extends Error {
-  constructor(message) {
+  constructor(message, { unavailable = false, timeout = false } = {}) {
     super(message);
     this.name = 'WorkerFailure';
     this.retriable = true;
+    this.unavailable = unavailable;
+    this.timeout = timeout;
   }
 }
 
@@ -85,11 +105,6 @@ function freshCspViolation() {
   return lastCspViolation;
 }
 
-const UNLOCK_HINT =
-  'Unlock once on a permissive site (any page without a strict CSP) — every ' +
-  'other tab, including this one, then reuses the AES-GCM entry cache instead ' +
-  'of running Argon2.';
-
 // Turn a Worker `error` event into something a human can act on. Chrome gives
 // us no message at all when the worker *script* was blocked, which is by far
 // the most common cause, so we correlate with the CSP violation report.
@@ -105,15 +120,20 @@ function describeWorkerError(e) {
       'Argon2 worker was blocked by this page\'s Content Security Policy (' +
       (v.directive || 'unknown directive') +
       (v.blockedURI ? ', blocked ' + v.blockedURI : '') +
-      '). Argon2 needs "worker-src blob:" plus WebAssembly ("wasm-unsafe-eval"). ' +
-      UNLOCK_HINT
+      '). Argon2 needs "worker-src blob:".'
     );
   }
   return (
     'Argon2 worker failed to start and the browser reported no reason. This ' +
     'page\'s CSP most likely forbids "worker-src blob:" (or Trusted Types ' +
-    'rejected the blob URL). ' + UNLOCK_HINT
+    'rejected the blob URL).'
   );
+}
+
+// @noble/hashes budgets memory in bytes and defaults to 1 GiB; give it headroom
+// above what the KDF parameters ask for, capped at what it accepts (< 2^32).
+function maxmemFor(memKib) {
+  return Math.min(0xffffffff, Math.max(1 << 30, memKib * 1024 * 2));
 }
 
 function getTrustedTypePolicy() {
@@ -142,21 +162,23 @@ function getTrustedTypePolicy() {
 function startWorker() {
   installCspListener();
 
-  // Worker source: argon2 UMD (sets self.argon2) + message router.
-  //
-  // The `unhandledrejection` forwarder is essential: when the page CSP blocks
-  // WebAssembly, emscripten aborts inside a promise nobody awaits, and the
-  // worker never posts anything — the main thread would wait forever.
+  // Worker source: noble argon2 IIFE (sets self.nobleArgon2) + message router.
+  // The handler is deliberately synchronous — this is a worker, blocking it is
+  // the point. `unhandledrejection` is forwarded as a safety net so a worker
+  // that dies asynchronously can never leave the main thread waiting.
   const handler =
     ';self.addEventListener("message",function(e){' +
     'var d=e.data;' +
     'if(!d||d.type!=="hash")return;' +
     'try{' +
-    'self.argon2.hash(d.params).then(function(r){' +
-    'self.postMessage({id:d.id,hash:r.hash});' +
-    '}).catch(function(err){' +
-    'self.postMessage({id:d.id,error:String((err&&err.message)||err)});' +
+    'var T={0:"argon2d",1:"argon2i",2:"argon2id"};' +
+    'var f=self.nobleArgon2[T[d.params.type]];' +
+    'if(!f)throw new Error("unknown argon2 type "+d.params.type);' +
+    'var h=f(d.params.pass,d.params.salt,{' +
+    't:d.params.time,m:d.params.mem,p:d.params.parallelism,' +
+    'dkLen:d.params.hashLen,version:d.params.version,maxmem:d.params.maxmem' +
     '});' +
+    'self.postMessage({id:d.id,hash:h});' +
     '}catch(err){' +
     'self.postMessage({id:d.id,error:String((err&&err.message)||err)});' +
     '}' +
@@ -165,7 +187,7 @@ function startWorker() {
     'self.postMessage({type:"fatal",error:String((e.reason&&e.reason.message)||e.reason||"unhandled rejection")});' +
     '});';
 
-  const wrapperSrc = ARGON2_BUNDLED_JS + handler;
+  const wrapperSrc = ARGON2_WORKER_JS + handler;
   const blob = new Blob([wrapperSrc], { type: 'application/javascript' });
   const url = URL.createObjectURL(blob);
   const tt = getTrustedTypePolicy();
@@ -181,10 +203,11 @@ function startWorker() {
     worker = new Worker(safeUrl);
   } catch (e) {
     URL.revokeObjectURL(url);
-    throw new Error(
-      'Cannot start Argon2 Worker. Page CSP likely forbids worker-src blob: ' +
-      'or Trusted Types blocks blob: script URLs. (' + (e && e.message || e) + ') ' +
-      UNLOCK_HINT
+    throw new WorkerFailure(
+      'Cannot start the Argon2 worker. This page\'s CSP likely forbids ' +
+      '"worker-src blob:" or Trusted Types blocks blob: script URLs. (' +
+      (e && e.message || e) + ')',
+      { unavailable: true }
     );
   }
 
@@ -208,6 +231,8 @@ function startWorker() {
   worker.addEventListener('message', (e) => {
     const data = e.data || {};
     if (data.type === 'fatal') {
+      // The worker ran but something async blew up. Retry once on a fresh
+      // worker before giving up on workers altogether.
       die(new WorkerFailure('Argon2 worker aborted: ' + (data.error || 'unknown error')));
       return;
     }
@@ -221,7 +246,9 @@ function startWorker() {
 
   worker.addEventListener('error', (e) => {
     console.error('[KeePass] argon2 worker error', e);
-    die(new WorkerFailure(describeWorkerError(e)));
+    // No message means the worker *script* never loaded — i.e. CSP blocked it,
+    // so respawning would fail identically. A message means it ran and threw.
+    die(new WorkerFailure(describeWorkerError(e), { unavailable: !(e && e.message) }));
   });
 
   // A message that cannot be deserialized cannot be matched to a pending id,
@@ -233,7 +260,10 @@ function startWorker() {
 
   function post(params) {
     if (dead) {
-      return Promise.reject(new WorkerFailure(deadReason || 'Argon2 worker is not running'));
+      return Promise.reject(new WorkerFailure(
+        deadReason ? deadReason.message : 'Argon2 worker is not running',
+        { unavailable: deadReason ? deadReason.unavailable : true }
+      ));
     }
     const id = nextId++;
     return new Promise((resolve, reject) => {
@@ -242,8 +272,8 @@ function startWorker() {
       const timer = setTimeout(() => {
         die(new WorkerFailure(
           'Argon2 worker did not respond within ' + Math.round(REQUEST_TIMEOUT_MS / 1000) +
-          's. It was most likely killed by the browser or blocked by this page\'s CSP. ' +
-          UNLOCK_HINT
+          's. It was most likely killed by the browser.',
+          { timeout: true }
         ));
       }, REQUEST_TIMEOUT_MS);
 
@@ -280,8 +310,6 @@ function invalidate(info) {
   if (info && currentInfo !== info) return;
   currentInfo = null;
   workerInfoPromise = null;
-  // Force kdbxweb to be re-wired against the next worker.
-  ensureArgon2Wired._wired = false;
 }
 
 function ensureWorker() {
@@ -298,8 +326,8 @@ function ensureWorker() {
   return workerInfoPromise;
 }
 
-// Free the worker (and its WASM heap) as soon as no hash is in flight. Called
-// after every successful unlock so tabs don't sit on ~80 MB forever.
+// Free the worker (and its working memory) as soon as no hash is in flight.
+// Called after every unlock so tabs don't sit on tens of MB until they close.
 export function releaseArgon2() {
   if (activeHashes > 0) {
     releaseWhenIdle = true;
@@ -311,53 +339,77 @@ export function releaseArgon2() {
   if (info) info.terminate();
 }
 
-async function hashWithRetry(params) {
-  activeHashes++;
+// Main-thread path, used when a blob: Worker is impossible on this page.
+// Synchronous on purpose: the async variant of @noble/hashes yields via
+// `scheduler.yield()`, which lets a couple of frames render but starves every
+// timer — measurably worse than a clean, short freeze.
+function hashOnMainThread(params) {
+  const name = ARGON2_TYPES[params.type];
+  const fn = name && mainThreadArgon2[name];
+  if (!fn) throw new Error('Unknown Argon2 type: ' + params.type);
+  return fn(params.pass, params.salt, {
+    t: params.time,
+    m: params.mem,
+    p: params.parallelism,
+    dkLen: params.hashLen,
+    version: params.version,
+    maxmem: params.maxmem,
+  });
+}
+
+async function hashInWorker(params) {
   let lastErr;
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const info = await ensureWorker();
-        return await info.post(params);
-      } catch (e) {
-        lastErr = e;
-        if (!e || !e.retriable) throw e;
-        // The worker died, timed out or was blocked. ensureWorker() spawns a
-        // fresh one; give it exactly one more chance so a transient death is
-        // invisible to the user, while a CSP block still fails fast.
-        console.warn(
-          '[KeePass] argon2 attempt ' + (attempt + 1) + ' failed; retrying on a fresh worker:',
-          e.message
-        );
-      }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const info = await ensureWorker();
+      return await info.post(params);
+    } catch (e) {
+      lastErr = e;
+      if (!e || !e.retriable) throw e;
+      // A worker simply cannot run here — respawning would fail identically.
+      if (e.unavailable) throw e;
+      console.warn(
+        '[KeePass] argon2 attempt ' + (attempt + 1) + ' failed; retrying on a fresh worker:',
+        e.message
+      );
     }
-    throw lastErr;
+  }
+  throw lastErr;
+}
+
+async function hash(params) {
+  activeHashes++;
+  try {
+    if (workerUnavailable) return hashOnMainThread(params);
+    try {
+      return await hashInWorker(params);
+    } catch (e) {
+      // Argon2 itself rejected the parameters, or the worker was merely slow:
+      // neither is a reason to freeze the page on the main thread.
+      if (!e || !e.retriable || e.timeout) throw e;
+      workerUnavailable = true;
+      console.warn(
+        '[KeePass] Argon2 worker unavailable on this page; hashing on the main ' +
+        'thread instead (the page will freeze briefly): ' + e.message
+      );
+      return hashOnMainThread(params);
+    }
   } finally {
     activeHashes--;
     if (activeHashes === 0 && releaseWhenIdle) releaseArgon2();
   }
 }
 
-// Wire kdbxweb -> argon2 worker. Mirrors Tusk/services/keepassService.js:11.
+// Wire kdbxweb -> argon2. Mirrors Tusk/services/keepassService.js:11.
+// kdbxweb 2.1.1 calls this as
+//   argon2(password, salt, memoryKiB, iterations, hashLength, parallelism, type, version)
 export async function ensureArgon2Wired() {
   const kdbxweb = globalThis.kdbxweb;
   if (!kdbxweb) throw new Error('kdbxweb not loaded');
-  if (ensureArgon2Wired._wired && currentInfo) return;
-  // Spawn the worker now so CSP failures surface at unlock time with a
-  // specific error rather than failing later inside kdbxweb.Kdbx.load.
-  await ensureWorker();
+  if (ensureArgon2Wired._wired) return;
   kdbxweb.CryptoEngine.setArgon2Impl(
     (password, salt, memory, iterations, length, parallelism, type, version) => {
-      // argon2-browser 1.18 hardcodes Argon2 v0x13 in its WASM call and
-      // ignores params.version, so a KDBX4 header asking for v0x10 would
-      // silently derive the wrong key. Fail loudly instead.
-      if (version !== undefined && version !== 0x13) {
-        return Promise.reject(new Error(
-          'Unsupported Argon2 version 0x' + Number(version).toString(16) +
-          ': the bundled argon2-browser only implements 0x13.'
-        ));
-      }
-      return hashWithRetry({
+      return hash({
         pass: new Uint8Array(password),
         salt: new Uint8Array(salt),
         time: iterations,
@@ -366,6 +418,7 @@ export async function ensureArgon2Wired() {
         parallelism,
         type,
         version,
+        maxmem: maxmemFor(memory),
       });
     }
   );

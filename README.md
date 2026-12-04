@@ -41,10 +41,10 @@ TOTP algorithms.
 
 ### Limitations
 
-- **Won't work on extremely strict sites.** Sites whose CSP blocks
-  `worker-src blob:` can't run the first Argon2 unlock (a permissive site
-  handles the first unlock, then the AES cache covers strict sites). See
-  [Limitations / non-goals](#limitations--non-goals).
+- **Brief page freeze on the strictest sites.** If a site's CSP blocks
+  `worker-src blob:`, the first Argon2 unlock runs on the main thread and the
+  page freezes for the duration of the hash (typically a fraction of a second).
+  See [Limitations / non-goals](#limitations--non-goals).
 - **Requires a secure context (HTTPS, or localhost).** All decryption goes
   through the Web Crypto API (`crypto.subtle`), which browsers expose only in
   secure contexts. The script therefore activates on `https://` pages and on
@@ -63,18 +63,20 @@ See [Limitations / non-goals](#limitations--non-goals) and
   and supplies HTTP Basic auth from the share token.
 - Caches encrypted bytes in `GM_setValue`; conditional GETs with
   `If-None-Match` / `If-Modified-Since` so re-syncs are cheap.
-- KDBX3 + KDBX4 supported. Argon2 runs inside a dedicated Web Worker spawned
-  from a `blob:` URL, with a Trusted Types policy for strict-CSP sites. The
-  WASM blob is inlined at build time — no runtime CDN fetch beyond the
-  Tampermonkey install.
+- KDBX3 + KDBX4 supported, including both Argon2 versions (0x13 and the
+  legacy 0x10). Argon2 is pure JS (`@noble/hashes`) and runs inside a
+  dedicated Web Worker spawned from a `blob:` URL, with a Trusted Types
+  policy for strict-CSP sites; if a site forbids that, it falls back to the
+  main thread. Everything is inlined at build time — no runtime CDN fetch
+  beyond the Tampermonkey install.
 - **Two-stage decryption.** The first unlock anywhere runs Argon2 on the
-  KDBX (heavy work, requires a Web Worker which strict-CSP sites may block).
+  KDBX (heavy work, off the main thread when the page allows a Worker).
   After success, the in-memory entries are re-wrapped with AES-GCM (key
   derived from the master password via PBKDF2) and cached in `GM_setValue`.
-  Subsequent unlocks — including on strict-CSP sites where Argon2 cannot
-  run — adopt the cache via plain Web Crypto (`crypto.subtle`), which is
-  available everywhere with no `unsafe-eval` / Trusted Types issues. The
-  cache is invalidated automatically when sync brings new KDBX bytes
+  Subsequent unlocks — including on strict-CSP sites — adopt the cache via
+  plain Web Crypto (`crypto.subtle`), which is available everywhere with no
+  `unsafe-eval` / Trusted Types issues. The cache is invalidated automatically
+  when sync brings new KDBX bytes
   (sha256 mismatch).
 - **Cross-tab unlocked state via `GM_setValue` + `GM_addValueChangeListener`,**
   so unlocking once makes the database available on every origin where the
@@ -103,7 +105,8 @@ npm install
 npm run build
 ```
 
-Output: `dist/keepass.user.js` (~110 KB, includes inlined Argon2 WASM).
+Output: `dist/keepass.user.js` (~118 KB, includes Argon2 inlined for the Worker
+and for the main-thread fallback).
 
 ## Install
 
@@ -176,14 +179,13 @@ live 6-digit code with a countdown ring. Steam guard codes are detected via
 - **Read only.** Write/modify of the KDBX is not supported.
 - **No keyfile support.** Password-only unlock.
 - **One database** at a time (the configured URL).
-- **Strict-CSP sites need a permissive site for the first unlock.** Argon2
-  runs in a Web Worker spawned from a `blob:` URL, and its WASM has to be
-  compiled inside that worker. Sites whose CSP forbids `worker-src blob:`,
-  forbids WebAssembly (`'wasm-unsafe-eval'` missing from `script-src`), or
-  whose Trusted Types refuse blob: script URLs cannot perform the first
-  decrypt — the unlock fails with a message naming the blocking directive
-  instead of a generic error. Once any tab has done it, the AES cache takes
-  over and strict-CSP sites work fine.
+- **Strict-CSP sites may freeze briefly on the first unlock.** Argon2 runs in
+  a Web Worker spawned from a `blob:` URL. If a site's CSP forbids
+  `worker-src blob:` (or its Trusted Types refuse blob: script URLs), KeeTab
+  hashes on the main thread instead — the unlock still works, but the page is
+  frozen for the duration of the hash (~0.3 s for a typical 64 MiB database,
+  longer for a heavy one). Once any tab has unlocked, the AES cache takes over
+  and no Argon2 runs at all.
 - Fetch is `GM_xmlhttpRequest` and uses the network freely; it's your
   responsibility to host the KDBX somewhere reasonable (private gist, S3
   signed URL, etc.).
@@ -198,8 +200,8 @@ src/
   sync.js                   Conditional GET via GM_xmlhttpRequest; KDBX magic check
   session.js                Cross-tab session via GM_setValue + change listener;
                             leader election; idle watcher
-  argon2-loader.js          Spawns argon2 in a Web Worker (blob: + Trusted Types)
-                            and wires kdbxweb.CryptoEngine.setArgon2Impl
+  argon2-loader.js          Argon2 for kdbxweb: @noble/hashes in a blob: Worker
+                            (+ Trusted Types), main-thread fallback, respawn
   kdbx.js                   decryptKdbx, group walk, {REF:...} resolution,
                             entry serialize/deserialize for AES cache
   matcher.js                parseUrl, getValidTokens, rankEntries (from Tusk)
@@ -208,9 +210,7 @@ src/
     panel.js                Shadow-DOM panel and views (unlock / unlocking /
                             list / detail / settings)
     styles.css              Inlined styles
-vendor/
-  argon2-bundled.min.js     argon2-browser 1.18.0 (UMD with embedded WASM)
-build.mjs                   esbuild bundler + argon2 inline + header prepend
+build.mjs                   esbuild bundler + argon2 worker inline + header prepend
 dist/keepass.user.js        Final installable userscript
 ARCHITECTURE.md             Internal architecture and data flow
 DECISIONS.md                Chronological design decisions / ADRs
