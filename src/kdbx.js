@@ -2,6 +2,7 @@
 // Adapted from Tusk/services/keepassService.js and keepassReference.js
 // (kdbxweb-based; works for KDBX3 and KDBX4 once Argon2 is wired).
 
+import * as kdbxweb from 'kdbxweb';
 import { ensureArgon2Wired, releaseArgon2 } from './argon2-loader.js';
 
 function camel(str) {
@@ -133,8 +134,6 @@ export function resolveValue(entry, fieldName, allEntries) {
 // ---- Decrypt ----------------------------------------------------------------
 
 export async function decryptKdbx(buffer, masterPassword) {
-  const kdbxweb = globalThis.kdbxweb;
-  if (!kdbxweb) throw new Error('kdbxweb not loaded');
   try {
     await ensureArgon2Wired();
     const creds = new kdbxweb.Credentials(
@@ -188,8 +187,6 @@ export function serializeEntries(entries) {
 }
 
 export function deserializeEntries(arr) {
-  const kdbxweb = globalThis.kdbxweb;
-  if (!kdbxweb) throw new Error('kdbxweb not loaded');
   return arr.map((entry) => {
     const out = { ...entry };
     if (entry.protectedData) {

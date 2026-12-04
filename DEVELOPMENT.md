@@ -190,8 +190,10 @@ freely:
 - **OPFS-backed cache** instead of `GM_setValue` for the encrypted KDBX
   bytes — would scale better for >5 MB databases. Tampermonkey's
   `GM_setValue` is fine for typical KDBX sizes (low-MB).
-- **Smaller bundle.** Inlining argon2 + kdbxweb pushes the file toward
-  ~500 KB. If we ever inline kdbxweb too, run a minifier pass —
-  currently disabled to keep the file grep-able.
+- **Smaller bundle.** The script is now ~342 KB, of which 136 KB is minified
+  kdbxweb. If that ever matters, the options are: minify the whole file
+  (currently off so the installed script stays grep-able), tree-shake kdbxweb
+  from its TypeScript sources instead of the UMD build, or re-introduce a
+  single `@require` for kdbxweb (see D-003).
 - **Stronger cache crypto.** If D-005 ever changes to no-persist of the
   master password, see D-016 for the parameters that need to be revisited.

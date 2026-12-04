@@ -25,8 +25,9 @@ TOTP algorithms.
   shipped bundle you can't inspect.
 - **Updates are opt-in.** Auto-update is togglable in Tampermonkey, so you can
   pin a reviewed version and avoid silent supply-chain pushes.
-- **Lightweight and universally installable.** It's a single userscript, so it
-  runs anywhere Tampermonkey runs — including ChromeOS and other locked-down
+- **Lightweight and universally installable.** It's a single self-contained
+  userscript — no `@require`, no CDN, no extension permissions — so it runs
+  anywhere Tampermonkey runs, including ChromeOS and other locked-down
   environments where you can't install native extensions.
 
 ### Disadvantages
@@ -67,8 +68,10 @@ See [Limitations / non-goals](#limitations--non-goals) and
   legacy 0x10). Argon2 is pure JS (`@noble/hashes`) and runs inside a
   dedicated Web Worker spawned from a `blob:` URL, with a Trusted Types
   policy for strict-CSP sites; if a site forbids that, it falls back to the
-  main thread. Everything is inlined at build time — no runtime CDN fetch
-  beyond the Tampermonkey install.
+  main thread.
+- **Fully self-contained.** kdbxweb, Argon2 and all UI code are bundled into
+  the one file: no `@require`, no CDN, no third-party network request at
+  install or at runtime. The only network traffic is your own KDBX URL.
 - **Two-stage decryption.** The first unlock anywhere runs Argon2 on the
   KDBX (heavy work, off the main thread when the page allows a Worker).
   After success, the in-memory entries are re-wrapped with AES-GCM (key
@@ -105,8 +108,9 @@ npm install
 npm run build
 ```
 
-Output: `dist/keepass.user.js` (~118 KB, includes Argon2 inlined for the Worker
-and for the main-thread fallback).
+Output: `dist/keepass.user.js` (~342 KB — fully self-contained: Argon2,
+kdbxweb and all UI code are inlined, so there is no `@require` and no
+third-party request at install or at runtime).
 
 ## Install
 
@@ -194,7 +198,7 @@ live 6-digit code with a countdown ring. Steam guard codes are detected via
 
 ```
 src/
-  metadata.txt              Userscript header (@name, @grant, @require, ...)
+  metadata.txt              Userscript header (@name, @grant, @match, ...)
   main.js                   Entrypoint: wires storage/sync/session/UI; AES cache logic
   storage.js                GM_* wrappers, config, base64, sha256, AES-GCM helpers
   sync.js                   Conditional GET via GM_xmlhttpRequest; KDBX magic check

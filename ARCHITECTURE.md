@@ -64,8 +64,7 @@ delivered to every tab/origin running this userscript.
                   │ main bundle      │
                   └──────────────────┘
 
-Externals:
-  globalThis.kdbxweb        (loaded via @require, see metadata.txt)
+Externals (all Tampermonkey APIs — there are no third-party globals):
   GM_xmlhttpRequest         (network)
   GM_setValue/GM_getValue   (persistent storage, cross-origin)
   GM_addValueChangeListener (cross-tab change events)
@@ -382,8 +381,10 @@ Dev dependencies: `esbuild` and `@noble/hashes`.
 - Trusted Types policy name is `keepass-userscript-argon2`. Two userscripts
   trying to register the same policy name would conflict; if you ever
   rename, update both `argon2-loader.js` and any docs that mention it.
-- `kdbxweb` is the only `@require`'d external. Its UMD bundle attaches to
-  `globalThis.kdbxweb` synchronously when the userscript loads.
+- There are no `@require`s and no third-party globals: `kdbxweb` is bundled
+  (minified, 136 KB) and imported directly by `kdbx.js` and
+  `argon2-loader.js`. Its Node-only externals (`crypto`, `@xmldom/xmldom`)
+  are aliased to throwing shims in `src/shims/`.
 - The OTP `MutationObserver` in `panel.js` is attached to the entire shadow
   root with `subtree:true` to detect when the OTP row is removed (so we can
   stop the per-second tick). When refactoring the panel, remember to keep

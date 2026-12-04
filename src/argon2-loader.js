@@ -39,6 +39,7 @@ const ARGON2_WORKER_JS = '__ARGON2_WORKER_JS__';
 // Imported statically so the main-thread fallback needs no eval and no
 // network; the worker gets its own copy inlined by build.mjs.
 import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js';
+import * as kdbxweb from 'kdbxweb';
 
 const mainThreadArgon2 = { argon2d, argon2i, argon2id };
 
@@ -404,8 +405,6 @@ async function hash(params) {
 // kdbxweb 2.1.1 calls this as
 //   argon2(password, salt, memoryKiB, iterations, hashLength, parallelism, type, version)
 export async function ensureArgon2Wired() {
-  const kdbxweb = globalThis.kdbxweb;
-  if (!kdbxweb) throw new Error('kdbxweb not loaded');
   if (ensureArgon2Wired._wired) return;
   kdbxweb.CryptoEngine.setArgon2Impl(
     (password, salt, memory, iterations, length, parallelism, type, version) => {

@@ -9,6 +9,7 @@
   },
   "devDependencies": {
     "@noble/hashes": "^2.4.0",
-    "esbuild": "^0.28.0"
+    "esbuild": "^0.28.0",
+    "kdbxweb": "^2.1.1"
   }
 }

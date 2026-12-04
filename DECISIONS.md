@@ -56,28 +56,40 @@ asking for the legacy **v0x10**.
 
 ---
 
-## D-003 — Inlined argon2 (instead of CDN @require)
+## D-003 — Everything inlined (no CDN @require)
 
-**Choice.** Embed the Argon2 implementation into the final userscript at build
-time rather than pulling it from a CDN with `@require`.
+**Choice.** Every dependency is bundled into the final userscript at build
+time: `@noble/hashes` (Argon2), `kdbxweb`, and our own source. The installed
+script has **no** `@require` and makes no third-party requests, ever.
 
 **Alternatives.**
 
-- `@require https://cdn.jsdelivr.net/npm/argon2-browser@…` — relies on a
-  CDN at install time.
+- `@require https://cdn.jsdelivr.net/npm/kdbxweb@…` — what we used until
+  v0.5.0. Relies on a CDN at install/update time, and on Tampermonkey's
+  `@require` cache behaving.
 - `@resource` + `GM_getResourceText` — same CDN dependency.
 
 **Reasons.**
 
 - Self-host requirement from the original brief: minimise runtime
   third-party dependencies.
-- One file is easier to audit and pin.
-- Tampermonkey caches `@require` content after install anyway, so the
-  install-time-only CDN dependency was the only thing being avoided.
+- One file is easier to audit, pin and ship; an update is atomic instead of
+  "userscript + whatever jsdelivr served".
+- Removes a supply-chain path: a compromised CDN response could no longer
+  swap out the crypto library.
 
-**Trade-off.** kdbxweb is *still* `@require`'d from jsdelivr because the
-user explicitly approved that. If we ever bundle it too, update
-`metadata.txt` and `build.mjs` and remove the `@require` line.
+**Trade-off.** The script grows from ~118 KB to ~342 KB, of which 136 KB is
+minified kdbxweb. That is parse cost on every matched page. Mitigations:
+kdbxweb is pre-minified (322 KB → 136 KB) while our own source stays readable,
+and the script only *parses* on a match — the expensive work (Argon2) stays
+lazy. If this ever matters more than self-containment, the escape hatch is to
+re-introduce a single `@require` for kdbxweb and drop it from `build.mjs`.
+
+**kdbxweb's Node externals.** Its UMD build `require`s Node's `crypto` and
+`@xmldom/xmldom`. Both are used only in fallbacks that cannot run in a
+browser (no `crypto.subtle` / no native `DOMParser`), so `build.mjs` aliases
+them to shims in `src/shims/` that throw with an explanatory message if they
+are ever reached. See `src/shims/node-crypto.cjs` and `src/shims/xmldom.cjs`.
 
 ---
 

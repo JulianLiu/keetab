@@ -269,9 +269,6 @@ function installMenu() {
     );
     return;
   }
-  if (!globalThis.kdbxweb) {
-    console.warn('[KeePass] kdbxweb global not present — @require may have failed');
-  }
   panel.configure({
     onUnlock: unlockWithPassword,
     onAdopt: adoptAndDecrypt,
