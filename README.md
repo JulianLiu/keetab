@@ -190,6 +190,11 @@ live 6-digit code with a countdown ring. Steam guard codes are detected via
   frozen for the duration of the hash (~0.3 s for a typical 64 MiB database,
   longer for a heavy one). Once any tab has unlocked, the AES cache takes over
   and no Argon2 runs at all.
+- **Nothing waits forever.** Every step of an unlock has a timeout (AES cache
+  15 s, download 90 s, decrypt 180 s), the Argon2 worker must prove it started
+  within 3 s, and the panel shows a live "step + elapsed" line while it waits.
+  If something is blocked you get a message naming the step instead of a
+  spinner that never ends — see D-018.
 - Fetch is `GM_xmlhttpRequest` and uses the network freely; it's your
   responsibility to host the KDBX somewhere reasonable (private gist, S3
   signed URL, etc.).

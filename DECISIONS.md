@@ -495,3 +495,52 @@ KDBX URL. Leader election needs to be cross-origin, so
 **Failure mode.** Brief overlaps of two leaders (during election churn)
 cause the server to receive 2 conditional GETs instead of 1 — harmless;
 both will be 304 in the common case.
+
+---
+
+## D-018 — Bounded waits and diagnostics on the unlock path
+
+**Choice.** Every await that can block during unlock/adoption is wrapped in a
+labelled timeout, the Argon2 worker must prove it started before its first
+request, and the panel shows a live "step + elapsed" line while it waits.
+
+**Why.** v0.5.x could sit on "Adopting unlocked session from another tab…"
+indefinitely. Two independent bugs:
+
+1. `startAdoption()` returned early when an attempt was already in flight,
+   after setting the view to `unlocking` — so the spinner was left up with no
+   promise and no watchdog attached, and one stuck attempt blocked every
+   later one. "Cancel" only hid the view; the attempt kept running.
+2. A worker that is blocked *silently* — no `error` event at all, which CSP
+   does not always produce — cost two full 120 s request timeouts before
+   anything happened, and then failed without saying why.
+
+**What we added.**
+
+- **Worker startup handshake.** The worker posts `{type:'ready'}` as soon as
+  its script evaluates. No hello within 3 s ⇒ treat it as unavailable and use
+  the main thread. This is the piece that makes timeouts workable: it
+  separates "the worker is blocked" from "the hash is slow", which no single
+  timeout value can do.
+- **Per-request timeout after the handshake** (60 s), one retry on a fresh
+  worker.
+- **Step timeouts in `main.js`**: AES cache 15 s, download 90 s, decrypt
+  180 s — each raising `Timed out after Ns while <step>`.
+- **A progress marker** (`src/progress.js`): `aes-cache`, `download`,
+  `decrypt`, `argon2-worker`, `argon2-main`, `kdbx-load`, so any failure
+  names the last step it reached.
+- **Panel**: live step + elapsed line, a hint after 10 s, likely causes after
+  30 s, a 300 s safety-net watchdog, and Cancel now *abandons* the attempt
+  instead of just hiding it. The manual unlock form gets the same progress
+  line and the same "last step" suffix on errors.
+
+**Deliberately not done.** No main-thread fallback on timeout — an expensive
+KDF would then freeze the page for minutes. No whole-flow timeout below the
+step level, so a legitimately slow unlock is never killed.
+
+**Verified.** 13/13 loader tests (including a worker that never says hello).
+End-to-end on the shipped script, driving the real panel: adoption with a
+silently blocked worker now completes in ~4 s instead of 240 s + an error;
+CSP-blocked in ~1.6 s; and a WebCrypto call that never settles produces
+"Timed out after 180s while decrypting the database. Last step: loading the
+KDBX with kdbxweb (started 180s ago)." instead of an endless spinner.

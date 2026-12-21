@@ -40,14 +40,19 @@ const ARGON2_WORKER_JS = '__ARGON2_WORKER_JS__';
 // network; the worker gets its own copy inlined by build.mjs.
 import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js';
 import kdbxweb from 'kdbxweb';
+import { setStep, getStep } from './progress.js';
 
 const mainThreadArgon2 = { argon2d, argon2i, argon2id };
 
-// Per-request ceiling. Deliberately generous: a KDBX with a large memory cost
-// can legitimately take tens of seconds. The point is to never hang forever
-// when the worker dies silently (Chrome can also kill a worker under memory
-// pressure without firing anything).
-const REQUEST_TIMEOUT_MS = 120_000;
+// Per-request ceiling, applied only once the worker has said hello. A worker
+// that never answers after that is hung or was killed by the browser.
+const REQUEST_TIMEOUT_MS = 60_000;
+
+// How long the worker has to prove it started. A CSP-blocked or Trusted-Types
+// -blocked worker usually fires an `error` event, but not always — some
+// configurations leave it silently dead. Without this handshake such a page
+// would sit on the spinner for two full request timeouts before falling back.
+const WORKER_READY_TIMEOUT_MS = 3_000;
 
 // How long a `securitypolicyviolation` report stays usable for attribution.
 const CSP_ATTRIBUTION_MS = 5_000;
@@ -186,7 +191,10 @@ function startWorker() {
     '});' +
     'self.addEventListener("unhandledrejection",function(e){' +
     'self.postMessage({type:"fatal",error:String((e.reason&&e.reason.message)||e.reason||"unhandled rejection")});' +
-    '});';
+    '});' +
+    // Handshake: proves the worker script actually evaluated, so the main
+    // thread can tell "blocked" from "still hashing".
+    'self.postMessage({type:"ready"});';
 
   const wrapperSrc = ARGON2_WORKER_JS + handler;
   const blob = new Blob([wrapperSrc], { type: 'application/javascript' });
@@ -218,10 +226,44 @@ function startWorker() {
   let deadReason = null;
   let info = null;
 
+  // Startup handshake: the worker posts {type:'ready'} as soon as its script
+  // has evaluated. No hello within WORKER_READY_TIMEOUT_MS means it never
+  // started, which is a different failure from "the hash is slow".
+  let readyState = 'pending';
+  let readyResolve = null;
+  let readyReject = null;
+  const readyPromise = new Promise((resolve, reject) => {
+    readyResolve = resolve;
+    readyReject = reject;
+  });
+  // Nothing may be awaiting the handshake yet (ensureWorker() spawns lazily),
+  // so make sure a rejection here can never become an unhandled rejection.
+  readyPromise.catch(() => {});
+  let readyTimer = setTimeout(() => {
+    if (readyState !== 'pending') return;
+    readyState = 'failed';
+    const err = new WorkerFailure(
+      'The Argon2 worker never started (no response within ' +
+      Math.round(WORKER_READY_TIMEOUT_MS / 1000) + 's). This page most likely ' +
+      'blocks "worker-src blob:" or Trusted Types refused the blob URL.',
+      { unavailable: true }
+    );
+    readyReject(err);
+    die(err);
+  }, WORKER_READY_TIMEOUT_MS);
+
   function die(reason) {
     if (dead) return;
     dead = true;
     deadReason = reason;
+    if (readyTimer !== null) {
+      clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+    if (readyState === 'pending') {
+      readyState = 'failed';
+      readyReject(reason);
+    }
     const inFlight = Array.from(pending.values());
     pending.clear();
     // Drop the cached promise so the next request spawns a fresh worker.
@@ -231,6 +273,17 @@ function startWorker() {
 
   worker.addEventListener('message', (e) => {
     const data = e.data || {};
+    if (data.type === 'ready') {
+      if (readyState === 'pending') {
+        readyState = 'ready';
+        if (readyTimer !== null) {
+          clearTimeout(readyTimer);
+          readyTimer = null;
+        }
+        readyResolve();
+      }
+      return;
+    }
     if (data.type === 'fatal') {
       // The worker ran but something async blew up. Retry once on a fresh
       // worker before giving up on workers altogether.
@@ -267,31 +320,42 @@ function startWorker() {
       ));
     }
     const id = nextId++;
-    return new Promise((resolve, reject) => {
-      // A worker that never answers is either dead or hung; kill it so the
-      // retry runs on a fresh one instead of waiting another full timeout.
-      const timer = setTimeout(() => {
-        die(new WorkerFailure(
-          'Argon2 worker did not respond within ' + Math.round(REQUEST_TIMEOUT_MS / 1000) +
-          's. It was most likely killed by the browser.',
-          { timeout: true }
-        ));
-      }, REQUEST_TIMEOUT_MS);
-
-      pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
-      });
-
-      try {
-        worker.postMessage({ type: 'hash', id, params });
-      } catch (e) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(new WorkerFailure(
-          'Failed to post hash request to the Argon2 worker: ' + (e && e.message || e)
-        ));
+    // Wait for the handshake first, so a worker that never started fails in
+    // ~3s instead of burning a full request timeout.
+    return readyPromise.then(() => {
+      if (dead) {
+        throw new WorkerFailure(
+          deadReason ? deadReason.message : 'Argon2 worker is not running',
+          { unavailable: deadReason ? deadReason.unavailable : true }
+        );
       }
+      return new Promise((resolve, reject) => {
+        // A worker that never answers is either dead or hung; kill it so the
+        // retry runs on a fresh one instead of waiting another full timeout.
+        const timer = setTimeout(() => {
+          die(new WorkerFailure(
+            'Argon2 (worker) did not respond within ' +
+            Math.round(REQUEST_TIMEOUT_MS / 1000) +
+            's. It was most likely killed by the browser.',
+            { timeout: true }
+          ));
+        }, REQUEST_TIMEOUT_MS);
+
+        pending.set(id, {
+          resolve: (v) => { clearTimeout(timer); resolve(v); },
+          reject: (err) => { clearTimeout(timer); reject(err); },
+        });
+
+        try {
+          worker.postMessage({ type: 'hash', id, params });
+        } catch (e) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(new WorkerFailure(
+            'Failed to post hash request to the Argon2 worker: ' + (e && e.message || e)
+          ));
+        }
+      });
     });
   }
 
@@ -348,14 +412,22 @@ function hashOnMainThread(params) {
   const name = ARGON2_TYPES[params.type];
   const fn = name && mainThreadArgon2[name];
   if (!fn) throw new Error('Unknown Argon2 type: ' + params.type);
-  return fn(params.pass, params.salt, {
-    t: params.time,
-    m: params.mem,
-    p: params.parallelism,
-    dkLen: params.hashLen,
-    version: params.version,
-    maxmem: params.maxmem,
-  });
+  const outer = getStep().step;
+  setStep('argon2-main');
+  try {
+    return fn(params.pass, params.salt, {
+      t: params.time,
+      m: params.mem,
+      p: params.parallelism,
+      dkLen: params.hashLen,
+      version: params.version,
+      maxmem: params.maxmem,
+    });
+  } finally {
+    // Hand the marker back, so a later failure names the step that was
+    // actually waiting (kdbxweb's AES import, say) rather than Argon2.
+    setStep(outer);
+  }
 }
 
 async function hashInWorker(params) {
@@ -363,7 +435,13 @@ async function hashInWorker(params) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const info = await ensureWorker();
-      return await info.post(params);
+      const outer = getStep().step;
+      setStep('argon2-worker');
+      try {
+        return await info.post(params);
+      } finally {
+        setStep(outer);
+      }
     } catch (e) {
       lastErr = e;
       if (!e || !e.retriable) throw e;

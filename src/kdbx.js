@@ -4,6 +4,7 @@
 
 import kdbxweb from 'kdbxweb';
 import { ensureArgon2Wired, releaseArgon2 } from './argon2-loader.js';
+import { setStep } from './progress.js';
 
 function camel(str) {
   return str
@@ -141,7 +142,11 @@ export async function decryptKdbx(buffer, masterPassword) {
       null
     );
     await creds.ready;
+    // Argon2 (inside Kdbx.load) overwrites this with its own finer-grained
+    // step; it is the fallback if the key derivation never gets that far.
+    setStep('kdbx-load');
     const db = await kdbxweb.Kdbx.load(buffer, creds);
+    setStep('entries');
     const entries = flattenGroups(db.groups);
     const versionMajor = db.header && db.header.versionMajor;
     const meta = {
@@ -151,7 +156,7 @@ export async function decryptKdbx(buffer, masterPassword) {
     return { entries, meta };
   } finally {
     // Argon2 is done either way; tear the worker down so this tab doesn't hold
-    // its ~80 MB WASM heap until the tab is closed. Deferred automatically if
+    // its working memory until the tab is closed. Deferred automatically if
     // another decrypt is still in flight.
     releaseArgon2();
   }

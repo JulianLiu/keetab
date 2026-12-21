@@ -88,6 +88,12 @@ You probably don't have to. But if you do:
 - Do not "optimise" the main-thread fallback into noble's `*Async` variants:
   they yield via `scheduler.yield()`, which renders a couple of frames but
   starves every timer (measured: 0 timer callbacks during a 300 ms hash).
+- Keep the worker's `{type:'ready'}` handshake. It is the only way to tell
+  "the worker is blocked" from "the hash is slow"; without it a silently
+  blocked worker costs two full request timeouts. See D-018.
+- Keep the step timeouts in `main.js` and the panel's adopt watchdog. If you
+  add a step that can block, wrap it in `stepTimeout()` and mark it with
+  `setStep()` so failures can name it.
 - If you touch the hashing itself, re-check against the reference C
   implementation: 3 Argon2 types × versions 0x13/0x10, plus p=2, dkLen=64
   and m=8. A one-line `argon2ref type t m p hashlen version hexpass hexsalt`
@@ -143,10 +149,12 @@ Before merging anything that touches storage, decryption, or the panel:
 ## File map (≤1 minute orientation)
 
 ```
-src/main.js          ~270 lines  glue everything together; the orchestrator
+src/main.js          ~330 lines  glue everything together; the orchestrator
 src/storage.js       ~190 lines  GM_*, AES helpers, defaults
 src/sync.js          ~160 lines  HTTP, conditional GET, magic-byte check
 src/session.js       ~220 lines  cross-tab session + leader election
+src/timeout.js       ~30  lines  withTimeout() + StepTimeout
+src/progress.js      ~50  lines  current-step marker for diagnostics
 src/argon2-loader.js ~330 lines  noble Argon2: blob: Worker + main-thread fallback
 src/kdbx.js          ~200 lines  decrypt + serialize for AES cache
 src/matcher.js       ~95  lines  URL ranking (port from Tusk)

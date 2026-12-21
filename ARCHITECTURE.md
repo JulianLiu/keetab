@@ -92,6 +92,9 @@ The orchestrator. Owns:
 - Sync wrappers: `manualSync` (button / menu) and the leader's periodic
   poll. Both clear the AES cache when they detect new bytes.
 - Hotkey parser (`Ctrl+Shift+K` style strings → keyboard event matcher).
+- Step timeouts for the three decrypt entry points (see `src/timeout.js`):
+  AES cache 15 s, download 90 s, decrypt 180 s. Each step also marks
+  `src/progress.js`, so any failure names the last step it reached.
 
 ### `src/storage.js`
 
@@ -166,15 +169,36 @@ directly so the main-thread fallback needs neither `eval` nor the network.
 Argon2 runs off the main thread whenever the page allows a Worker. Both
 Argon2 versions are supported (0x13 and the legacy 0x10).
 
+**Startup handshake.** The worker posts `{type:'ready'}` as soon as its script
+evaluates, and the main thread waits up to 3 s for it. This is what makes the
+timeouts below workable: it distinguishes "the worker is blocked" from "the
+hash is slow", which no single timeout value can do. A blocked worker usually
+fires an `error` event, but not always — some configurations leave it
+silently dead, and before v0.6.0 that cost two full request timeouts.
+
 Failure handling:
 
 | Situation | Signal | Result |
 | --- | --- | --- |
 | CSP forbids `worker-src blob:` | `error` event with **no message** | Classified via `securitypolicyviolation`; hash runs on the main thread (page freezes for the hash duration) |
+| Worker never starts, no event at all | no `{type:'ready'}` within 3 s | Main-thread fallback, no retry |
 | Trusted Types refuses the blob URL | `new Worker()` throws | Same main-thread fallback |
 | Worker dies / fatals | `error` with a message, or a forwarded `fatal` | One retry on a fresh worker, then main-thread fallback |
-| Worker silent for 120 s | request timeout | Reported; **no** fallback (may just be an expensive KDF) |
+| Worker alive but silent for 60 s | request timeout | Reported; **no** fallback (may just be an expensive KDF) |
 | Bad KDF parameters | Argon2 error from the worker | Reported; never retried or fallen back on |
+
+### `src/timeout.js` and `src/progress.js`
+
+`withTimeout(promise, ms, label)` races a call against a timer and rejects
+with `StepTimeout` ("Timed out after 180s while decrypting the database.").
+The losing promise keeps running — WebCrypto and worker calls cannot be
+cancelled — but its rejection is swallowed so it can never surface as an
+unhandled rejection.
+
+`progress.js` holds one marker for "what is this tab doing right now"
+(`aes-cache`, `download`, `decrypt`, `argon2-worker`, `argon2-main`,
+`kdbx-load`, `entries`). The panel renders it live while waiting, and every
+failure message ends with `Last step: <step> (started Ns ago).`
 
 
 ### `src/kdbx.js`

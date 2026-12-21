@@ -5,6 +5,8 @@ import * as session from './session.js';
 import { syncOnce, looksLikeKdbx, bufferPreview } from './sync.js';
 import { decryptKdbx, serializeEntries, deserializeEntries } from './kdbx.js';
 import { releaseArgon2 } from './argon2-loader.js';
+import { withTimeout } from './timeout.js';
+import { setStep } from './progress.js';
 import * as panel from './ui/panel.js';
 
 function gmNotify(text, title) {
@@ -59,6 +61,27 @@ function clearAesCache() {
 }
 
 // ---- Unlock flow ------------------------------------------------------------
+//
+// Every await that can block is bounded and labelled, so a page that swallows
+// a call (a silently blocked worker, a WebCrypto call that never settles, a
+// GM_xmlhttpRequest that never calls back) produces a diagnostic naming the
+// step instead of an endless spinner.
+const STEP_TIMEOUTS = {
+  'aes-cache': 15_000,
+  download: 90_000,
+  decrypt: 180_000,
+};
+
+const STEP_LABELS = {
+  'aes-cache': 'reading the AES-GCM entry cache',
+  download: 'downloading the database',
+  decrypt: 'decrypting the database',
+};
+
+function stepTimeout(promise, step) {
+  setStep(step);
+  return withTimeout(promise, STEP_TIMEOUTS[step], STEP_LABELS[step]);
+}
 
 async function unlockWithPassword(masterPassword) {
   let buffer = getCachedKdbx();
@@ -71,7 +94,7 @@ async function unlockWithPassword(masterPassword) {
   }
   if (!buffer) {
     // No cache yet: download first.
-    const r = await syncOnce({ force: true });
+    const r = await stepTimeout(syncOnce({ force: true }), 'download');
     if (r.status === 'first' || r.status === 'updated') buffer = r.buffer;
     else buffer = getCachedKdbx();
     if (!buffer) throw new Error('Failed to download database');
@@ -79,7 +102,7 @@ async function unlockWithPassword(masterPassword) {
   if (!looksLikeKdbx(buffer)) {
     throw new Error('Cached file is not a KDBX. Preview: ' + bufferPreview(buffer));
   }
-  const { entries, meta } = await decryptKdbx(buffer, masterPassword);
+  const { entries, meta } = await stepTimeout(decryptKdbx(buffer, masterPassword), 'decrypt');
   session.setUnlocked({ masterPassword, entries, meta });
   // Populate the AES cache so other tabs (including strict-CSP ones) can
   // adopt the unlocked state without running Argon2. Fire-and-forget.
@@ -93,14 +116,14 @@ async function unlockWithPassword(masterPassword) {
 //
 // Fast path: if a valid AES cache exists, we decrypt that with the shared
 // password using only Web Crypto AES-GCM (no Argon2, no CSP issues).
-// Slow path: full Argon2 KDBX unlock — only works on pages where the Argon2
-// Worker can be spawned (most pages, but not strict-CSP ones).
+// Slow path: full Argon2 KDBX unlock — in a Worker where the page allows one,
+// on the main thread where it does not.
 async function adoptAndDecrypt(pwd) {
   if (!pwd) throw new Error('No shared password');
   if (session.isUnlocked() && session.getState().masterPassword === pwd) return;
 
   // Try AES cache first (no Argon2 needed).
-  const cached = await tryAesCacheAdoption(pwd);
+  const cached = await stepTimeout(tryAesCacheAdoption(pwd), 'aes-cache');
   if (cached) {
     session.setUnlocked({
       masterPassword: pwd,
@@ -115,7 +138,7 @@ async function adoptAndDecrypt(pwd) {
   let buffer = getCachedKdbx();
   if (buffer && !looksLikeKdbx(buffer)) buffer = null;
   if (!buffer) {
-    const r = await syncOnce({ force: true });
+    const r = await stepTimeout(syncOnce({ force: true }), 'download');
     if (r.status === 'first' || r.status === 'updated') buffer = r.buffer;
     else buffer = getCachedKdbx();
     if (!buffer) throw new Error('Failed to download database');
@@ -123,7 +146,7 @@ async function adoptAndDecrypt(pwd) {
   if (!looksLikeKdbx(buffer)) {
     throw new Error('Cached file is not a KDBX. Preview: ' + bufferPreview(buffer));
   }
-  const { entries, meta } = await decryptKdbx(buffer, pwd);
+  const { entries, meta } = await stepTimeout(decryptKdbx(buffer, pwd), 'decrypt');
   session.setUnlocked({ masterPassword: pwd, entries, meta, share: false });
   // Refresh AES cache so the next adoption (this tab or any other) is fast.
   populateAesCache(entries, meta, pwd);
@@ -139,7 +162,7 @@ async function redecryptIfUnlocked() {
   if (!buffer) return;
   const pwd = session.getState().masterPassword;
   try {
-    const { entries, meta } = await decryptKdbx(buffer, pwd);
+    const { entries, meta } = await stepTimeout(decryptKdbx(buffer, pwd), 'decrypt');
     session.setUnlocked({
       masterPassword: pwd,
       entries,

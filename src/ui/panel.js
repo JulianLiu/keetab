@@ -7,6 +7,7 @@ import { resolveValue } from '../kdbx.js';
 import { rankEntries, filterByText, sortEntries, parseUrl } from '../matcher.js';
 import { makeOtp } from '../otp.js';
 import { syncOnce } from '../sync.js';
+import { describeCurrentStep } from '../progress.js';
 
 let host = null;
 let shadow = null;
@@ -93,20 +94,88 @@ export function openPanel({ view } = {}) {
   render();
 }
 
+// ---- adoption attempt lifecycle --------------------------------------------
+//
+// Every step of an adoption has its own timeout (see main.js), so a blocked
+// call fails with a diagnostic rather than hanging. This adds the two things
+// the steps cannot: a live "what step, how long" line so the user is never
+// left guessing, and a safety-net watchdog so the spinner can never outlive
+// the attempt — including the case where an attempt is already running.
+
+const ADOPT_HINT_MS = 10_000;      // start explaining what's happening
+const ADOPT_WARN_MS = 30_000;      // spell out the likely causes
+const ADOPT_WATCHDOG_MS = 300_000; // belt and braces; step timeouts fire first
+
 let adoptInFlight = false;
+let adoptSeq = 0;
+let adoptWatchdog = null;
+let adoptTicker = null;
+let adoptStartedAt = 0;
+
+function stopAdoptTimers() {
+  if (adoptWatchdog) { clearTimeout(adoptWatchdog); adoptWatchdog = null; }
+  if (adoptTicker) { clearInterval(adoptTicker); adoptTicker = null; }
+}
+
+// Give up on the running attempt. Bumping adoptSeq invalidates its callbacks,
+// and clearing adoptInFlight is what stops a stuck attempt from blocking every
+// later one (that was the "stuck on Adopting… forever" bug).
+function abandonAdoption(message) {
+  adoptSeq++;
+  adoptInFlight = false;
+  stopAdoptTimers();
+  viewState.unlockingError = message || '';
+  viewState.view = 'unlock';
+  if (isOpen()) render();
+}
+
+function diagnostic(err) {
+  const base = (err && err.message) || String(err);
+  return base + ' Last step: ' + describeCurrentStep() + '.';
+}
+
 function startAdoption(pwd) {
   viewState.view = 'unlocking';
+  // An attempt is already running: keep showing *its* spinner and leave its
+  // timers alone rather than stacking a second attempt on top.
+  if (adoptInFlight) {
+    if (isOpen()) render();
+    return;
+  }
   viewState.unlockingError = '';
-  if (adoptInFlight) return;
   adoptInFlight = true;
+  adoptStartedAt = Date.now();
+  const seq = ++adoptSeq;
+  stopAdoptTimers();
+
+  adoptWatchdog = setTimeout(() => {
+    if (seq !== adoptSeq) return;
+    abandonAdoption(
+      'Adoption did not finish within ' + Math.round(ADOPT_WATCHDOG_MS / 1000) + 's. ' +
+      'Last step: ' + describeCurrentStep() + '. This page may be blocking the ' +
+      'Argon2 worker or Web Crypto, or the database KDF is very expensive. ' +
+      'Try unlocking with your master password, or unlock once on a site ' +
+      'without a strict CSP.'
+    );
+  }, ADOPT_WATCHDOG_MS);
+
+  // Refresh the step/elapsed line while the spinner is up.
+  adoptTicker = setInterval(() => {
+    if (seq === adoptSeq && isOpen() && viewState.view === 'unlocking') render();
+  }, 1000);
+
   Promise.resolve()
     .then(() => adoptHandler && adoptHandler(pwd))
+    .then(() => { if (seq === adoptSeq) stopAdoptTimers(); })
     .catch((e) => {
-      viewState.unlockingError = (e && e.message) || String(e);
+      if (seq !== adoptSeq) return; // already abandoned
+      stopAdoptTimers();
+      adoptInFlight = false;
+      viewState.unlockingError = diagnostic(e);
       viewState.view = 'unlock';
       if (isOpen()) render();
     })
-    .finally(() => { adoptInFlight = false; });
+    .finally(() => { if (seq === adoptSeq) adoptInFlight = false; });
 }
 
 export function closePanel() {
@@ -248,12 +317,23 @@ function renderUnlock() {
     errorBox.style.display = 'block';
     viewState.unlockingError = '';
   }
+  // Same idea as the adoption spinner: never leave the user guessing which
+  // step they are waiting on.
+  const progress = el('div', { class: 'info', style: 'opacity:0.6;font-size:11px;display:none' });
   const btn = el('button', { class: 'primary' }, 'Unlock');
 
   async function go() {
     btn.disabled = true;
     btn.textContent = 'Unlocking…';
     errorBox.style.display = 'none';
+    progress.style.display = 'block';
+    const startedAt = Date.now();
+    const paint = () => {
+      progress.textContent = 'Step: ' + describeCurrentStep() +
+        ' · ' + Math.max(0, Math.round((Date.now() - startedAt) / 1000)) + 's elapsed';
+    };
+    paint();
+    const ticker = setInterval(paint, 1000);
     try {
       await unlockHandler(input.value);
       input.value = '';
@@ -262,31 +342,48 @@ function renderUnlock() {
       viewState.selectedIndex = 0;
       render();
     } catch (e) {
-      errorBox.textContent = 'Failed: ' + (e.message || e);
+      errorBox.textContent = 'Failed: ' + diagnostic(e);
       errorBox.style.display = 'block';
       btn.disabled = false;
       btn.textContent = 'Unlock';
+    } finally {
+      clearInterval(ticker);
+      progress.style.display = 'none';
     }
   }
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
   btn.addEventListener('click', go);
 
-  wrap.append(input, errorBox, btn);
+  wrap.append(input, progress, errorBox, btn);
   return wrap;
 }
 
 function renderUnlocking() {
   const wrap = el('div', { class: 'unlock' });
+  const elapsedMs = Date.now() - adoptStartedAt;
+  const elapsedS = Math.max(0, Math.round(elapsedMs / 1000));
   wrap.append(
     el('div', { class: 'info' }, 'Adopting unlocked session from another tab…'),
+    // Always say what we are waiting on and for how long, so a blocked call is
+    // visible instead of looking like a hang.
     el('div', { class: 'info', style: 'opacity:0.6;font-size:11px' },
-      'Decrypting (Argon2 may take 1–3 seconds).'),
+      'Step: ' + describeCurrentStep() + ' · ' + elapsedS + 's elapsed'),
   );
+  if (elapsedMs >= ADOPT_WARN_MS) {
+    wrap.append(el('div', { class: 'info', style: 'opacity:0.85;font-size:11px' },
+      'Still waiting. Likely causes: this page blocks blob: workers (Argon2 ' +
+      'then runs on the main thread), Web Crypto is not answering, or the ' +
+      'database KDF is very expensive. It will stop on its own with a ' +
+      'diagnostic; you can also cancel and unlock manually.'));
+  } else if (elapsedMs >= ADOPT_HINT_MS) {
+    wrap.append(el('div', { class: 'info', style: 'opacity:0.75;font-size:11px' },
+      'Taking longer than usual — Argon2 may be running on the main thread ' +
+      'because this page blocks blob: workers.'));
+  }
   const cancel = el('button', { class: 'secondary' }, 'Cancel and unlock manually');
-  cancel.addEventListener('click', () => {
-    viewState.view = 'unlock';
-    render();
-  });
+  // Cancelling must actually abandon the attempt, otherwise adoptInFlight stays
+  // true and every later adoption shows a spinner that nothing will resolve.
+  cancel.addEventListener('click', () => abandonAdoption(''));
   wrap.append(cancel);
   return wrap;
 }
